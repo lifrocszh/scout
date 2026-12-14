@@ -68,11 +68,15 @@ worker() {
   # compose.yaml cannot wait for a healthy coordinator: on a restart the crawl
   # is already complete, so the coordinator exits 0 before it ever turns
   # healthy. Wait for its port instead, and leave quietly if the crawl is done.
-  until (exec 3<>"/dev/tcp/$COORDINATOR_HOST/$PORT") 2>/dev/null; do
+  # Check for completion before every probe: a proxy in front of the coordinator
+  # (Toxiproxy in the chaos suite) accepts connections after the coordinator has
+  # exited, so a reachable port does not mean there is still a crawl to join.
+  while :; do
     if crawl_completed; then
       log "crawl $RUN_ID already completed; no work for this worker"
       return 0
     fi
+    (exec 3<>"/dev/tcp/$COORDINATOR_HOST/$PORT") 2>/dev/null && break
     sleep 1
   done
   exec scout worker --coordinator "http://$COORDINATOR_HOST:$PORT" --data-dir /tmp/scout-worker
