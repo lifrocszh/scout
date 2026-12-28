@@ -214,5 +214,5 @@ fn lock_frontier(tx: &mut postgres::Transaction<'_>, run_id: &str) -> Result<(),
     Ok(())
 }
 fn storage(error: postgres::Error) -> Error {
-    Error::storage(format!("shared sitemap discovery: {error}"))
+    Error::database("shared sitemap discovery", &error)
 }

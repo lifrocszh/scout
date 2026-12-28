@@ -26,6 +26,7 @@ use std::collections::HashSet;
 use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::PathBuf;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tonic::{Request, Response, Status, transport::Server};
@@ -64,6 +65,8 @@ struct CoordinatorContext {
     scheduled: bool,
     database_url: String,
     storage_pressure: storage_pressure::StoragePressure,
+    /// An accepted capture may be missing from the spool because its commit was not confirmed.
+    projection_incomplete: AtomicBool,
 }
 
 #[derive(Default)]
@@ -370,6 +373,7 @@ fn coordinator_main(
     })();
     let spool = match recovered {
         Ok(spool) => spool,
+        Err(error) if error.is_transient() => return Err(error),
         Err(error) => {
             let _ = frontier.mark_run_failed(&run_id);
             return Err(Error::storage(error.message));
@@ -456,6 +460,7 @@ fn coordinator_main(
             scheduled,
             database_url,
             storage_pressure,
+            projection_incomplete: AtomicBool::new(false),
         },
         memory: Mutex::new(CoordinatorMemory::default()),
         frontier: frontier_pool,
@@ -583,7 +588,10 @@ fn validate_allowed_origin(config: &Config, value: &str) -> Result<(), Status> {
 }
 
 fn to_status(error: Error) -> Status {
-    if error.code == "stale_lease" {
+    if error.is_transient() {
+        // Not a verdict on the run: only Status::internal stops the coordinator.
+        Status::unavailable(error.message)
+    } else if error.code == "stale_lease" {
         Status::failed_precondition(error.message)
     } else if error.code == "safety_cap" {
         Status::resource_exhausted(error.message)

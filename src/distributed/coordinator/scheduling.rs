@@ -6,6 +6,9 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use tokio::sync::{mpsc, oneshot};
 
+const MIN_DATABASE_RETRY: Duration = Duration::from_millis(100);
+const MAX_DATABASE_RETRY: Duration = Duration::from_secs(2);
+
 type Reply<T> = oneshot::Sender<Result<T, Status>>;
 
 pub(super) struct SchedulerHandle {
@@ -36,7 +39,25 @@ struct Waits {
     initializing_permits: HashMap<String, InitialPermit>,
     next_permit_generation: u64,
     storage_pressure: StoragePressureState,
+    completion: Completion,
     closed: bool,
+}
+
+/// How far the end of the run got, kept across dispatch passes because a transient error can
+/// hide whether a commit went through.
+#[derive(Default)]
+enum Completion {
+    #[default]
+    Open,
+    RunUnconfirmed(CompletedRun),
+    RunCommitted(CompletedRun),
+    ScheduleUnconfirmed(CompletedRun),
+    Published,
+}
+
+struct CompletedRun {
+    stop_reason: &'static str,
+    source_ids: Vec<String>,
 }
 
 struct PendingReply<T> {
@@ -251,6 +272,7 @@ pub(super) fn close(state: &CoordinatorState) {
 pub(super) async fn run(state: Arc<CoordinatorState>, mut commands: mpsc::Receiver<Command>) {
     let mut waits = Waits::default();
     let mut jobs = tokio::task::JoinSet::new();
+    let mut database_retry = None;
     loop {
         if state.scheduler.closed.load(Ordering::Relaxed) {
             close_waits(&mut waits);
@@ -337,11 +359,50 @@ pub(super) async fn run(state: Arc<CoordinatorState>, mut commands: mpsc::Receiv
                 close_waits(&mut waits);
                 break;
             }
+            Err(error) if error.code() == tonic::Code::Unavailable => {
+                if database_retry.is_none() {
+                    emit_shared(
+                        &state.context.events,
+                        "coordinator.database_unavailable",
+                        "failure",
+                        serde_json::json!({"error": error.message()}),
+                    );
+                }
+                let delay = database_retry.map_or(MIN_DATABASE_RETRY, |delay: Duration| {
+                    (delay * 2).min(MAX_DATABASE_RETRY)
+                });
+                database_retry = Some(delay);
+                // Waiting RPCs stay queued. New ones join them without shortening the backoff.
+                let retry = tokio::time::sleep(delay);
+                tokio::pin!(retry);
+                loop {
+                    tokio::select! {
+                        () = &mut retry => break,
+                        _ = state.schedule_changed.notified() => {
+                            if state.scheduler.closed.load(Ordering::Relaxed) {
+                                break;
+                            }
+                        }
+                        command = commands.recv() => match command {
+                            Some(command) => process_command(&state, &mut waits, command, &mut jobs).await,
+                            None => break,
+                        },
+                    }
+                }
+            }
             Err(_) => {
                 close_waits(&mut waits);
                 break;
             }
             Ok((false, delay)) => {
+                if database_retry.take().is_some() {
+                    emit_shared(
+                        &state.context.events,
+                        "coordinator.database_recovered",
+                        "success",
+                        serde_json::json!({}),
+                    );
+                }
                 tokio::select! {
                     _ = notified => {},
                     command = commands.recv() => match command {
@@ -949,8 +1010,7 @@ fn prune_permit_waits(
         })
         .collect();
     for id in cancelled {
-        let wait = waits.permits.remove(&id).expect("pending wait");
-        let worker = &wait
+        let worker = &waits.permits[&id]
             .request
             .lease
             .as_ref()
@@ -959,6 +1019,7 @@ fn prune_permit_waits(
         frontier
             .cancel_request_wait(&context.run_id, worker, &id)
             .map_err(to_status)?;
+        let wait = waits.permits.remove(&id).expect("pending wait");
         for pending in wait.replies {
             let _ = pending.reply.send(Err(Status::failed_precondition(
                 "queued request lease expired or wait cancelled",
@@ -1071,31 +1132,17 @@ fn dispatch(
         } else {
             Vec::new()
         };
-        if frontier
-            .complete_run_if_quiescent(&run_id, stop_reason, &completed_source_ids, result_jobs)
-            .map_err(to_status)?
-        {
-            if context.scheduled {
-                let mut policy =
-                    RecrawlPolicyStore::connect(&context.database_url).map_err(to_status)?;
-                policy
-                    .complete_scheduled_run(&run_id, stop_reason)
-                    .map_err(to_status)?;
-            }
-            events.push(Event {
-                name: "crawl.completed",
-                level: "success",
-                data: serde_json::json!({
-                    "crawl_run_id": run_id,
-                    "stop_reason": stop_reason,
-                    "scheduled": context.scheduled,
-                    "selected_source_ids": context.config.sources.iter()
-                        .map(|source| source.source_id.clone()).collect::<Vec<_>>(),
-                    "completed_source_ids": completed_source_ids,
-                    "durable_event": true,
-                }),
-            });
-        }
+        complete_run(
+            context,
+            frontier,
+            &mut waits.completion,
+            CompletedRun {
+                stop_reason,
+                source_ids: completed_source_ids,
+            },
+            result_jobs,
+            events,
+        )?;
     } else if !waits.claims.is_empty() {
         let assignment_budget = claim_assignment_budget(
             can_assign,
@@ -1114,9 +1161,18 @@ fn dispatch(
                 if claim.reply.is_closed() {
                     continue;
                 }
-                let task = frontier
-                    .claim_one_excluding(&run_id, &claim.worker_id, context.lease_timing, &excluded)
-                    .map_err(to_status)?;
+                let task = match frontier.claim_one_excluding(
+                    &run_id,
+                    &claim.worker_id,
+                    context.lease_timing,
+                    &excluded,
+                ) {
+                    Ok(task) => task,
+                    Err(error) => {
+                        waits.claims.push_front(claim);
+                        return Err(to_status(error));
+                    }
+                };
                 let Some(task) = task else {
                     waits.claims.push_front(claim);
                     break;
@@ -1153,9 +1209,11 @@ fn dispatch(
             ReadyPermit::Initializing => break,
             ReadyPermit::Pending(wait) => *wait,
             ReadyPermit::Missing => {
-                return Err(Status::internal(
-                    "durable queued request has no connected waiter",
-                ));
+                // A transient error answered the RPC without confirming what it queued.
+                frontier
+                    .discard_orphaned_request_wait(&run_id, &id)
+                    .map_err(to_status)?;
+                continue;
             }
         };
         let lease = wait
@@ -1164,7 +1222,7 @@ fn dispatch(
             .as_ref()
             .expect("validated lease")
             .clone();
-        let task_result = (|| {
+        let task_result: Result<_, Status> = (|| {
             let task = context.validate_lease(&lease, snapshot, frontier)?;
             let (origin, url) =
                 context.validate_request_url(&wait.request.url, &wait.request.request_kind)?;
@@ -1195,6 +1253,13 @@ fn dispatch(
                 break;
             }
             Ok((_task, Some(decision))) => permit_response(decision),
+            Err(error) if error.code() == tonic::Code::Unavailable => {
+                // The grant may have committed; asking again with the same request ID returns it.
+                for pending in wait.replies {
+                    let _ = pending.reply.send(Err(error.clone()));
+                }
+                return Err(error);
+            }
             Err(error) => {
                 frontier
                     .cancel_request_wait(
@@ -1258,6 +1323,89 @@ fn dispatch(
         delay
     };
     Ok((false, delay))
+}
+
+/// Complete the run once nothing is in flight, then release scheduled Sources and report it.
+/// Each step can be repeated after a transient error.
+fn complete_run(
+    context: &CoordinatorContext,
+    frontier: &mut FrontierStore,
+    completion: &mut Completion,
+    current: CompletedRun,
+    result_jobs: usize,
+    events: &mut Vec<Event>,
+) -> Result<(), Status> {
+    let run_id = &context.run_id;
+    if result_jobs == 0 && context.projection_incomplete.swap(false, Ordering::Relaxed) {
+        replay_accepted_captures(frontier, run_id, &context.crawl_dir, &context.spool)
+            .inspect_err(|_| context.projection_incomplete.store(true, Ordering::Relaxed))
+            .map_err(to_status)?;
+    }
+    let (run, repeated) = match std::mem::take(completion) {
+        Completion::Open => (current, false),
+        Completion::RunUnconfirmed(run) => (run, true),
+        later => {
+            *completion = later;
+            return publish_completed_run(context, completion, events);
+        }
+    };
+    let completed = frontier
+        .complete_run_if_quiescent(run_id, run.stop_reason, &run.source_ids, result_jobs)
+        .and_then(|completed| Ok(completed || (repeated && frontier.run_is_completed(run_id)?)));
+    match completed {
+        Ok(true) => *completion = Completion::RunCommitted(run),
+        Ok(false) => return Ok(()),
+        Err(error) => {
+            *completion = Completion::RunUnconfirmed(run);
+            return Err(to_status(error));
+        }
+    }
+    publish_completed_run(context, completion, events)
+}
+
+fn publish_completed_run(
+    context: &CoordinatorContext,
+    completion: &mut Completion,
+    events: &mut Vec<Event>,
+) -> Result<(), Status> {
+    let (run, repeated) = match std::mem::replace(completion, Completion::Published) {
+        Completion::RunCommitted(run) => (run, false),
+        Completion::ScheduleUnconfirmed(run) => (run, true),
+        _ => return Ok(()),
+    };
+    if context.scheduled {
+        let mut policy = match RecrawlPolicyStore::connect(&context.database_url) {
+            Ok(policy) => policy,
+            Err(error) => {
+                *completion = if repeated {
+                    Completion::ScheduleUnconfirmed(run)
+                } else {
+                    Completion::RunCommitted(run)
+                };
+                return Err(to_status(error));
+            }
+        };
+        if let Err(error) =
+            policy.complete_scheduled_run(&context.run_id, run.stop_reason, repeated)
+        {
+            *completion = Completion::ScheduleUnconfirmed(run);
+            return Err(to_status(error));
+        }
+    }
+    events.push(Event {
+        name: "crawl.completed",
+        level: "success",
+        data: serde_json::json!({
+            "crawl_run_id": context.run_id,
+            "stop_reason": run.stop_reason,
+            "scheduled": context.scheduled,
+            "selected_source_ids": context.config.sources.iter()
+                .map(|source| source.source_id.clone()).collect::<Vec<_>>(),
+            "completed_source_ids": run.source_ids,
+            "durable_event": true,
+        }),
+    });
+    Ok(())
 }
 
 fn completion_reason(

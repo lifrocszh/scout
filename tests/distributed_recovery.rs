@@ -921,6 +921,166 @@ fn storage_integrity_failure_fails_coordinator_and_run() {
     run.evidence("integrity", serde_json::json!({"run_id":run.id,"coordinator_exit_success":false,"run_status":status,"published_captures":0}));
 }
 
+/// Make the first matching write of `run` on `table` fail with `sqlstate`. The counter is a
+/// sequence, so the rollback that the error causes does not reset it.
+fn fail_once(run: &mut Run, table: &str, event: &str, condition: &str, sqlstate: &str) {
+    let name = format!("fault_{table}_{}", &run.id["run-".len()..][..8]);
+    run.database
+        .batch_execute(&format!(
+            "CREATE SEQUENCE {name};
+             CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('{name}') = 1 THEN
+                     RAISE EXCEPTION 'injected fault' USING ERRCODE = '{sqlstate}';
+                 END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER {name} BEFORE {event} ON {table} FOR EACH ROW
+                 WHEN (NEW.crawl_run_id = '{}' AND {condition}) EXECUTE FUNCTION {name}();",
+            run.id
+        ))
+        .unwrap();
+}
+
+fn drop_fault(run: &mut Run, table: &str) -> i64 {
+    let name = format!("fault_{table}_{}", &run.id["run-".len()..][..8]);
+    let calls = run
+        .database
+        .query_one(&format!("SELECT last_value FROM {name}"), &[])
+        .unwrap()
+        .get(0);
+    run.database
+        .batch_execute(&format!(
+            "DROP FUNCTION {name} CASCADE; DROP SEQUENCE {name};"
+        ))
+        .unwrap();
+    calls
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn transient_postgres_errors_do_not_fail_the_run() {
+    let fixture = Fixture::with_sitemaps("none");
+    let paths: &[&str] = &["/one", "/two", "/three", "/four", "/five", "/six"];
+    let mut run = Run::new(&fixture, &[("docs", paths)], 20, 0, 50, 20);
+    let application_name = run.application_name("coordinator");
+    run.database_url
+        .push_str(&format!(" application_name={application_name}"));
+    let mut coordinator = run.coordinator("transient");
+    // Every worker restart below costs its task an attempt.
+    run.database
+        .execute(
+            "UPDATE scout_crawl_tasks SET max_task_attempts = 100 WHERE crawl_run_id=$1",
+            &[&run.id],
+        )
+        .unwrap();
+    let faults = [
+        (
+            "scout_crawl_tasks",
+            "UPDATE",
+            "NEW.status = 'leased'",
+            "40P01",
+        ),
+        (
+            "scout_crawl_task_results",
+            "INSERT",
+            "NEW.capture_metadata IS NOT NULL",
+            "40001",
+        ),
+        (
+            "scout_crawl_runs",
+            "UPDATE",
+            "NEW.status = 'completed'",
+            "40001",
+        ),
+    ];
+    for (table, event, condition, sqlstate) in faults {
+        fail_once(&mut run, table, event, condition, sqlstate);
+    }
+
+    // Compose restarts a worker that exits because of a failed RPC.
+    let mut worker = run.worker("restarted-worker", None);
+    let mut keep_running = |run: &Run| {
+        assert!(
+            coordinator.0.try_wait().unwrap().is_none(),
+            "coordinator exited: {}",
+            fs::read_to_string(run.dir.join("transient.stderr")).unwrap()
+        );
+        if worker.0.try_wait().unwrap().is_some() {
+            worker = run.worker("restarted-worker", None);
+        }
+    };
+    wait(
+        || {
+            keep_running(&run);
+            run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL") >= 2
+        },
+        "captures accepted before the connections are cut",
+    );
+    let cut: i64 = run
+        .database
+        .query_one(
+            "SELECT count(pg_terminate_backend(pid)) FROM pg_stat_activity
+             WHERE application_name = $1",
+            &[&application_name],
+        )
+        .unwrap()
+        .get(0);
+    assert!(cut >= 8, "cut {cut} coordinator connections");
+    wait(
+        || {
+            keep_running(&run);
+            let events = run.events();
+            let last = events.iter().rfind(|event| {
+                event["event"]
+                    .as_str()
+                    .is_some_and(|name| name.starts_with("coordinator.database_"))
+            });
+            events
+                .iter()
+                .any(|event| event["event"] == "crawl.completed")
+                && last.is_some_and(|event| event["event"] == "coordinator.database_recovered")
+        },
+        "crawl completed after transient errors",
+    );
+
+    for (table, ..) in faults {
+        assert!(drop_fault(&mut run, table) > 1, "{table} was not retried");
+    }
+    let status: String = run
+        .database
+        .query_one(
+            "SELECT status FROM scout_crawl_runs WHERE crawl_run_id=$1",
+            &[&run.id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(status, "completed");
+    assert_eq!(
+        run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL"),
+        paths.len() as i64
+    );
+    let spooled: i64 = Connection::open(
+        run.dir
+            .join("crawls")
+            .join(&run.id)
+            .join("capture-spool.sqlite3"),
+    )
+    .unwrap()
+    .query_row("SELECT count(*) FROM captures", [], |row| row.get(0))
+    .unwrap();
+    assert_eq!(spooled, paths.len() as i64);
+    let events = run.events();
+    let count = |name: &str| events.iter().filter(|event| event["event"] == name).count();
+    assert_eq!(count("coordinator.failed"), 0);
+    assert_eq!(count("crawl.completed"), 1);
+    assert!(count("coordinator.database_unavailable") >= 1);
+    assert_eq!(
+        count("coordinator.database_unavailable"),
+        count("coordinator.database_recovered")
+    );
+}
+
 #[test]
 #[ignore = "requires disposable PostgreSQL database"]
 fn exhausted_source_minimum_does_not_poll_unclaimable_frontier() {

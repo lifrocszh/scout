@@ -54,14 +54,14 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin robots policy transaction: {error}")))?;
+            .map_err(|error| Error::database("begin robots policy transaction", &error))?;
         let settings = tx
             .query_opt(
                 "SELECT request_timeout_ms, permit_safety_margin_ms
                  FROM scout_crawl_request_policy WHERE crawl_run_id = $1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("read robots policy settings: {error}")))?
+            .map_err(|error| Error::database("read robots policy settings", &error))?
             .ok_or_else(|| Error::invalid(format!("crawl run {run_id:?} has no request policy")))?;
         let lease_ms: i64 = settings
             .get::<_, i64>(0)
@@ -76,7 +76,7 @@ impl FrontierStore {
              ON CONFLICT (crawl_run_id, origin) DO NOTHING",
                 &[&run_id, &origin, &worker_id, &lease_ms],
             )
-            .map_err(|error| Error::storage(format!("create robots refresh state: {error}")))?
+            .map_err(|error| Error::database("create robots refresh state", &error))?
             == 1;
         if inserted {
             if let Some(task) = task
@@ -85,7 +85,7 @@ impl FrontierStore {
                 return Err(Error::stale_lease("task lease is stale or unknown"));
             }
             tx.commit()
-                .map_err(|error| Error::storage(format!("commit robots refresh claim: {error}")))?;
+                .map_err(|error| Error::database("commit robots refresh claim", &error))?;
             return Ok(RobotsDecision::Refresh { epoch: 1 });
         }
         let row = tx
@@ -95,7 +95,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 AND origin = $2 FOR UPDATE",
                 &[&run_id, &origin],
             )
-            .map_err(|error| Error::storage(format!("lock robots policy state: {error}")))?;
+            .map_err(|error| Error::database("lock robots policy state", &error))?;
         if let Some(task) = task
             && !super::lock_live_task(&mut tx, task)?
         {
@@ -110,7 +110,7 @@ impl FrontierStore {
                  FROM scout_crawl_robots_policy WHERE crawl_run_id=$1 AND origin=$2",
                 &[&run_id, &origin],
             )
-            .map_err(|error| Error::storage(format!("recheck robots policy deadlines: {error}")))?;
+            .map_err(|error| Error::database("recheck robots policy deadlines", &error))?;
         let refresh_live: bool = freshness.get(0);
         let cache_fresh: bool = freshness.get(1);
         let state: String = row.get(0);
@@ -142,7 +142,7 @@ impl FrontierStore {
                     sitemaps,
                 };
                 tx.commit()
-                    .map_err(|error| Error::storage(format!("commit robots decision: {error}")))?;
+                    .map_err(|error| Error::database("commit robots decision", &error))?;
                 Ok(decision)
             }
             "refreshing" if refresh_live => {
@@ -155,15 +155,13 @@ impl FrontierStore {
                          WHERE crawl_run_id = $1 AND origin = $2 AND refresh_epoch = $3",
                         &[&run_id, &origin, &epoch, &lease_ms],
                     )
-                    .map_err(|error| Error::storage(format!("renew robots refresh claim: {error}")))?;
-                    tx.commit().map_err(|error| {
-                        Error::storage(format!("commit robots refresh claim: {error}"))
-                    })?;
+                    .map_err(|error| Error::database("renew robots refresh claim", &error))?;
+                    tx.commit()
+                        .map_err(|error| Error::database("commit robots refresh claim", &error))?;
                     Ok(RobotsDecision::Refresh { epoch })
                 } else {
-                    tx.commit().map_err(|error| {
-                        Error::storage(format!("commit robots refresh wait: {error}"))
-                    })?;
+                    tx.commit()
+                        .map_err(|error| Error::database("commit robots refresh wait", &error))?;
                     Ok(RobotsDecision::Waiting(Duration::from_millis(25)))
                 }
             }
@@ -180,10 +178,9 @@ impl FrontierStore {
                      WHERE crawl_run_id = $1 AND origin = $2",
                     &[&run_id, &origin, &worker_id, &next_epoch, &lease_ms],
                 )
-                .map_err(|error| Error::storage(format!("claim robots refresh: {error}")))?;
-                tx.commit().map_err(|error| {
-                    Error::storage(format!("commit robots refresh claim: {error}"))
-                })?;
+                .map_err(|error| Error::database("claim robots refresh", &error))?;
+                tx.commit()
+                    .map_err(|error| Error::database("commit robots refresh claim", &error))?;
                 Ok(RobotsDecision::Refresh { epoch: next_epoch })
             }
             other => Err(Error::storage(format!(
@@ -264,7 +261,7 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin robots refresh commit: {error}")))?;
+            .map_err(|error| Error::database("begin robots refresh commit", &error))?;
         if let Some(task) = task {
             if task.crawl_run_id != run_id || task.lease_owner != worker_id {
                 return Err(Error::stale_lease("task lease is stale or unknown"));
@@ -274,7 +271,7 @@ impl FrontierStore {
                  WHERE crawl_run_id=$1 AND origin=$2 FOR UPDATE",
                 &[&run_id, &origin],
             )
-            .map_err(|error| Error::storage(format!("lock robots refresh state: {error}")))?;
+            .map_err(|error| Error::database("lock robots refresh state", &error))?;
             if !super::lock_live_task(&mut tx, task)? {
                 return Err(Error::stale_lease("task lease is stale or unknown"));
             }
@@ -293,10 +290,9 @@ impl FrontierStore {
                    AND settings.crawl_run_id = robots.crawl_run_id",
                 &[&run_id, &origin, &worker_id, &epoch, &serialized, &body_sha256],
             )
-            .map_err(|error| Error::storage(format!("commit shared robots policy: {error}")))?;
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit robots refresh transaction: {error}"))
-        })?;
+            .map_err(|error| Error::database("commit shared robots policy", &error))?;
+        tx.commit()
+            .map_err(|error| Error::database("commit robots refresh transaction", &error))?;
         Ok(changed == 1)
     }
 
@@ -341,7 +337,7 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin robots refresh failure: {error}")))?;
+            .map_err(|error| Error::database("begin robots refresh failure", &error))?;
         if let Some(task) = task {
             if task.crawl_run_id != run_id || task.lease_owner != worker_id {
                 return Err(Error::stale_lease("task lease is stale or unknown"));
@@ -351,7 +347,7 @@ impl FrontierStore {
                  WHERE crawl_run_id=$1 AND origin=$2 FOR UPDATE",
                 &[&run_id, &origin],
             )
-            .map_err(|error| Error::storage(format!("lock robots refresh state: {error}")))?;
+            .map_err(|error| Error::database("lock robots refresh state", &error))?;
             if !super::lock_live_task(&mut tx, task)? {
                 return Err(Error::stale_lease("task lease is stale or unknown"));
             }
@@ -370,10 +366,9 @@ impl FrontierStore {
                    AND settings.crawl_run_id = robots.crawl_run_id",
                 &[&run_id, &origin, &worker_id, &epoch],
             )
-            .map_err(|error| Error::storage(format!("fail shared robots refresh: {error}")))?;
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit robots failure transaction: {error}"))
-        })?;
+            .map_err(|error| Error::database("fail shared robots refresh", &error))?;
+        tx.commit()
+            .map_err(|error| Error::database("commit robots failure transaction", &error))?;
         Ok(changed == 1)
     }
 }

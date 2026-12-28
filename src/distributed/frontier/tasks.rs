@@ -24,7 +24,7 @@ impl FrontierStore {
                    AND NOT (source_id = ANY($2::TEXT[]))",
                 &[&run_id, &excluded_source_ids],
             )
-            .map_err(|error| Error::storage(format!("count live leased crawl tasks: {error}")))?
+            .map_err(|error| Error::database("count live leased crawl tasks", &error))?
             .get(0);
         usize::try_from(count).map_err(|_| Error::storage("live task count does not fit memory"))
     }
@@ -35,8 +35,19 @@ impl FrontierStore {
                 "UPDATE scout_crawl_runs SET status = 'failed' WHERE crawl_run_id = $1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("mark crawl run failed: {error}")))?;
+            .map_err(|error| Error::database("mark crawl run failed", &error))?;
         Ok(())
+    }
+
+    pub(crate) fn run_is_completed(&mut self, run_id: &str) -> Result<bool, Error> {
+        self.client
+            .query_opt(
+                "SELECT 1 FROM scout_crawl_runs
+                 WHERE crawl_run_id = $1 AND status = 'completed'",
+                &[&run_id],
+            )
+            .map(|row| row.is_some())
+            .map_err(|error| Error::database("read crawl run status", &error))
     }
 
     #[expect(dead_code, reason = "not yet wired into scheduled-run cleanup")]
@@ -47,7 +58,7 @@ impl FrontierStore {
                AND NOT EXISTS (SELECT 1 FROM scout_crawl_tasks WHERE crawl_run_id=run.crawl_run_id)
                AND NOT EXISTS (SELECT 1 FROM scout_crawl_events WHERE crawl_run_id=run.crawl_run_id)",
             &[&run_id],
-        ).map_err(|error| Error::storage(format!("discard empty scheduled crawl run: {error}")))?;
+        ).map_err(|error| Error::database("discard empty scheduled crawl run", &error))?;
         Ok(())
     }
 
@@ -65,7 +76,7 @@ impl FrontierStore {
                  ON CONFLICT (crawl_run_id) DO NOTHING",
                 &[&run_id, &config_digest],
             )
-            .map_err(|error| Error::storage(format!("persist crawl run identity: {error}")))?
+            .map_err(|error| Error::database("persist crawl run identity", &error))?
             > 0;
         let stored = self
             .client
@@ -73,7 +84,7 @@ impl FrontierStore {
                 "SELECT config_digest,status FROM scout_crawl_runs WHERE crawl_run_id = $1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("read crawl run identity: {error}")))?;
+            .map_err(|error| Error::database("read crawl run identity", &error))?;
         let stored_digest: String = stored.get(0);
         if stored.get::<_, String>(1) == "failed" {
             return Err(Error::invalid(
@@ -91,7 +102,7 @@ impl FrontierStore {
                  VALUES ($1) ON CONFLICT (crawl_run_id) DO NOTHING",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("initialize task schedule cursor: {error}")))?;
+            .map_err(|error| Error::database("initialize task schedule cursor", &error))?;
         Ok(inserted)
     }
 
@@ -110,7 +121,7 @@ impl FrontierStore {
                  FROM scout_crawl_runs WHERE crawl_run_id = $1",
                 &[&run_id, &max_seconds],
             )
-            .map_err(|error| Error::storage(format!("check crawl duration: {error}")))?
+            .map_err(|error| Error::database("check crawl duration", &error))?
             .map(|row| row.get(0))
             .ok_or_else(|| Error::storage(format!("crawl run {run_id:?} does not exist")))
     }
@@ -188,7 +199,7 @@ impl FrontierStore {
                 ],
             )
             .map(|count| count > 0)
-            .map_err(|error| Error::storage(format!("enqueue crawl URL: {error}")))
+            .map_err(|error| Error::database("enqueue crawl URL", &error))
     }
 
     /// Claim exactly one due task; row locking coordinates independent PostgreSQL clients.
@@ -228,7 +239,7 @@ impl FrontierStore {
                     claimed_task(row)
                 })
             })
-            .map_err(|error| Error::storage(format!("claim crawl task: {error}")))
+            .map_err(|error| Error::database("claim crawl task", &error))
     }
 
     pub(crate) fn renew_lease(
@@ -241,7 +252,7 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin crawl task lease renewal: {error}")))?;
+            .map_err(|error| Error::database("begin crawl task lease renewal", &error))?;
         if !super::lock_live_task(&mut tx, task)? {
             metrics::LEASE_RENEWALS.inc(&["rejected"]);
             return Ok(false);
@@ -269,9 +280,9 @@ impl FrontierStore {
                     &task.idempotency_key,
                 ],
             )
-            .map_err(|error| Error::storage(format!("renew crawl task lease: {error}")))?;
+            .map_err(|error| Error::database("renew crawl task lease", &error))?;
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit crawl task lease renewal: {error}")))?;
+            .map_err(|error| Error::database("commit crawl task lease renewal", &error))?;
         metrics::LEASE_RENEWALS.inc(&[if changed == 1 { "renewed" } else { "rejected" }]);
         Ok(changed == 1)
     }
@@ -301,7 +312,7 @@ impl FrontierStore {
                 ],
             )
             .map(|count| count == 1)
-            .map_err(|error| Error::storage(format!("complete crawl task: {error}")))
+            .map_err(|error| Error::database("complete crawl task", &error))
     }
 
     /// Persist a bounded task retry or terminal failure. HTTP retry counts stay separate.
@@ -315,7 +326,7 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin crawl task failure: {error}")))?;
+            .map_err(|error| Error::database("begin crawl task failure", &error))?;
         if !super::lock_live_task(&mut tx, task)? {
             metrics::STALE_RESULTS.inc(&["fail_task"]);
             return Ok(None);
@@ -358,12 +369,12 @@ impl FrontierStore {
                     &task.idempotency_key,
                 ],
             )
-            .map_err(|error| Error::storage(format!("record crawl task failure: {error}")))?;
+            .map_err(|error| Error::database("record crawl task failure", &error))?;
         let result = row
             .map(|row| TaskStatus::parse(row.get::<_, &str>(0)))
             .transpose()?;
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit crawl task failure: {error}")))?;
+            .map_err(|error| Error::database("commit crawl task failure", &error))?;
         match result {
             Some(TaskStatus::Failed) => metrics::TASK_FAILURES.inc(&["failed"]),
             Some(_) => metrics::TASK_FAILURES.inc(&["retry"]),
@@ -393,7 +404,7 @@ impl FrontierStore {
                 ],
             )
             .map(|row| row.is_some())
-            .map_err(|error| Error::storage(format!("validate crawl task lease: {error}")))
+            .map_err(|error| Error::database("validate crawl task lease", &error))
     }
 
     /// Task counts by status for the frontier-depth gauges. One grouped scan of the run's tasks.
@@ -406,7 +417,7 @@ impl FrontierStore {
                  FROM scout_crawl_tasks WHERE crawl_run_id = $1 GROUP BY status",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("count crawl tasks by status: {error}")))?;
+            .map_err(|error| Error::database("count crawl tasks by status", &error))?;
         let mut counts = TaskStatusCounts::default();
         for row in rows {
             let (total, expired): (i64, i64) = (row.get(1), row.get(2));
@@ -436,7 +447,7 @@ impl FrontierStore {
                     OR (status = 'pending' AND NOT (source_id = ANY($2))))",
                 &[&run_id, &excluded],
             )
-            .map_err(|error| Error::storage(format!("count unfinished crawl tasks: {error}")))?
+            .map_err(|error| Error::database("count unfinished crawl tasks", &error))?
             .get(0);
         usize::try_from(count)
             .map_err(|_| Error::storage("unfinished crawl task count does not fit memory"))
@@ -455,7 +466,7 @@ impl FrontierStore {
                    AND status IN ('pending','leased')",
                 &[&run_id, &source_id],
             )
-            .map_err(|error| Error::storage(format!("count unfinished Source tasks: {error}")))?
+            .map_err(|error| Error::database("count unfinished Source tasks", &error))?
             .get(0);
         usize::try_from(count)
             .map_err(|_| Error::storage("unfinished Source task count does not fit memory"))

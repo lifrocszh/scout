@@ -17,7 +17,7 @@ pub(super) fn origin_backoff_ms(
         &[&run_id, &origin],
     )
     .map(|row| row.map_or(0, |row| row.get(0)))
-    .map_err(|error| Error::storage(format!("read origin backoff: {error}")))
+    .map_err(|error| Error::database("read origin backoff", &error))
 }
 
 /// Apply one reported request outcome to the origin's backoff. A throttling response also
@@ -53,7 +53,7 @@ pub(super) fn record_outcome(
                                           scout_crawl_origin_throttle.last_throttled_at)",
         &[&run_id, &origin, &next_ms, &throttled],
     )
-    .map_err(|error| Error::storage(format!("persist origin backoff: {error}")))?;
+    .map_err(|error| Error::database("persist origin backoff", &error))?;
     if throttled {
         let hold_ms = i64::try_from(throttle::hold_after_throttle(next, retry_after_ms))
             .map_err(|_| Error::storage("origin hold overflow"))?;
@@ -65,7 +65,7 @@ pub(super) fn record_outcome(
                                             EXCLUDED.next_allowed_at)",
             &[&run_id, &origin, &hold_ms],
         )
-        .map_err(|error| Error::storage(format!("hold throttled origin: {error}")))?;
+        .map_err(|error| Error::database("hold throttled origin", &error))?;
         metrics::ORIGIN_THROTTLE_RESPONSES.inc(&[origin]);
     }
     metrics::ORIGIN_BACKOFF_MS.set(&[origin], next as f64);
@@ -99,6 +99,6 @@ impl super::FrontierStore {
                     throttle_responses: row.get(1),
                 })
             })
-            .map_err(|error| Error::storage(format!("read origin throttle: {error}")))
+            .map_err(|error| Error::database("read origin throttle", &error))
     }
 }

@@ -40,6 +40,8 @@ the coordinator also keeps the run's events in `/data/logs/<run-id>.jsonl`. Even
 | `worker.registered`, `worker.started` | coordinator, worker | a worker (re)joined; each start gets a new worker ID |
 | `coordinator.resumed` | coordinator | a restarted coordinator picked up an existing run |
 | `crawl.completed` | coordinator | the run finished |
+| `coordinator.database_unavailable`, `coordinator.database_recovered` | coordinator | scheduling stopped on a transient Postgres error (`error` has the SQLSTATE) and later resumed |
+| `coordinator.failed` | coordinator | a fatal error: the run is marked `failed` |
 | `scout crawl failed: storage_failed: ... transport error` | worker (plain text) | the worker lost the coordinator and exited non-zero; it restarts |
 
 **Frontier.** The truth is in Postgres. From the Compose host:
@@ -139,6 +141,23 @@ saturated host).
   task runs again.
 - **Suite asserts.** After a 10 s pause, the crawl completed with every page captured once and the
   snapshot equal to the baseline; the recovery time is from unpause to the next accepted page.
+
+### Postgres restarted or refusing work
+
+Postgres drops the coordinator's connections, refuses new ones (restart, failover, too many
+clients), or rolls a transaction back because of a deadlock or serialization conflict.
+
+- **Symptoms.** The coordinator logs `coordinator.database_unavailable`, retries every 0.1 to 2 s
+  and logs `coordinator.database_recovered` when Postgres answers again. Worker calls that needed
+  the database in between fail with `Unavailable`.
+- **Diagnosis.** The event's `error`; `SELECT status FROM scout_crawl_runs` stays `active`.
+- **Action.** Fix Postgres. The coordinator reopens its connections and the crawl continues. Any
+  other database error (a constraint, a permission, a schema mismatch) is fatal: the coordinator
+  logs `coordinator.failed`, marks the run `failed` and exits.
+- **Tests assert.** `transient_postgres_errors_do_not_fail_the_run`
+  (`tests/distributed_recovery.rs`) injects deadlock and serialization errors into claim, accept
+  and completion and kills every coordinator connection; the crawl completes with every page
+  captured once.
 
 ### Slow network between workers and coordinator
 
