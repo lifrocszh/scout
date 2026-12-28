@@ -14,15 +14,17 @@ pub(super) async fn discover_origin(
         let measurement = super::super::metrics::RpcScope::new("claim_sitemap_discovery");
         let claim = ctx
             .rpc
-            .clone()
-            .claim_sitemap_discovery(proto::SitemapDiscoveryRequest {
-                protocol_version: PROTOCOL_VERSION,
-                lease: Some(lease.clone()),
-                origin: origin.to_owned(),
-            })
+            .call(
+                Call::new("claim_sitemap_discovery"),
+                proto::SitemapDiscoveryRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    lease: Some(lease.clone()),
+                    origin: origin.to_owned(),
+                },
+                |mut client, request| async move { client.claim_sitemap_discovery(request).await },
+            )
             .await
-            .map_err(|error| Error::storage(format!("claim sitemap discovery: {error}")))?
-            .into_inner();
+            .map_err(|error| Error::storage(format!("claim sitemap discovery: {error}")))?;
         drop(measurement);
         if claim.protocol_version != PROTOCOL_VERSION {
             return Err(Error::invalid("sitemap discovery protocol changed"));
@@ -56,19 +58,21 @@ pub(super) async fn discover_origin(
         let measurement = super::super::metrics::RpcScope::new("commit_sitemap_discovery");
         let committed = ctx
             .rpc
-            .clone()
-            .commit_sitemap_discovery(proto::CommitSitemapDiscoveryRequest {
-                protocol_version: PROTOCOL_VERSION,
-                lease: Some(lease.clone()),
-                origin: origin.to_owned(),
-                scan_epoch: claim.scan_epoch,
-                discovered_urls: discovered.into_iter().collect(),
-                error_reason,
-                retryable,
-            })
+            .call(
+                Call::new("commit_sitemap_discovery"),
+                proto::CommitSitemapDiscoveryRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    lease: Some(lease.clone()),
+                    origin: origin.to_owned(),
+                    scan_epoch: claim.scan_epoch,
+                    discovered_urls: discovered.into_iter().collect(),
+                    error_reason,
+                    retryable,
+                },
+                |mut client, request| async move { client.commit_sitemap_discovery(request).await },
+            )
             .await
-            .map_err(|error| Error::storage(format!("commit sitemap discovery: {error}")))?
-            .into_inner();
+            .map_err(|error| Error::storage(format!("commit sitemap discovery: {error}")))?;
         drop(measurement);
         if committed.protocol_version != PROTOCOL_VERSION || !committed.committed {
             return Err(Error::safety("sitemap discovery lease became stale"));
