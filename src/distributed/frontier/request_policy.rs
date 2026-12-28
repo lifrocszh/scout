@@ -67,7 +67,7 @@ impl FrontierStore {
                     &persisted.max_pending_requests,
                 ],
             )
-            .map_err(|error| Error::storage(format!("persist shared request policy: {error}")))?;
+            .map_err(|error| Error::database("persist shared request policy", &error))?;
         let row = self
             .client
             .query_one(
@@ -78,7 +78,7 @@ impl FrontierStore {
                  FROM scout_crawl_request_policy WHERE crawl_run_id = $1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("read shared request policy: {error}")))?;
+            .map_err(|error| Error::database("read shared request policy", &error))?;
         let stored = PersistedRequestPolicy {
             global_concurrency: row.get(0),
             origin_concurrency: row.get(1),
@@ -94,14 +94,15 @@ impl FrontierStore {
                 "crawl run {run_id:?} already has different shared request policy limits"
             )));
         }
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin origin request policy transaction: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin origin request policy transaction", &error))?;
         let configured: bool = tx.query_one(
             "SELECT origin_policy_configured FROM scout_crawl_request_policy WHERE crawl_run_id=$1 FOR UPDATE",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("lock origin request policy: {error}")))?
+        .map_err(|error| Error::database("lock origin request policy", &error))?
         .get(0);
         let stored_origins = tx
             .query(
@@ -109,7 +110,7 @@ impl FrontierStore {
              FROM scout_crawl_origin_request_policy WHERE crawl_run_id=$1 ORDER BY origin",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("read origin request policy: {error}")))?
+            .map_err(|error| Error::database("read origin request policy", &error))?
             .into_iter()
             .map(|row| PersistedOriginPolicy {
                 origin: row.get(0),
@@ -137,18 +138,16 @@ impl FrontierStore {
                         &policy.min_start_spacing_ms,
                     ],
                 )
-                .map_err(|error| {
-                    Error::storage(format!("persist origin request policy: {error}"))
-                })?;
+                .map_err(|error| Error::database("persist origin request policy", &error))?;
             }
             tx.execute(
                 "UPDATE scout_crawl_request_policy SET origin_policy_configured=TRUE WHERE crawl_run_id=$1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("finalize origin request policy: {error}")))?;
+            .map_err(|error| Error::database("finalize origin request policy", &error))?;
         }
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit origin request policy: {error}")))?;
+            .map_err(|error| Error::database("commit origin request policy", &error))?;
         Ok(inserted)
     }
 
@@ -244,9 +243,10 @@ impl FrontierStore {
         }
         let _measurement =
             crate::distributed::metrics::DatabaseScope::new("acquire_request_permit");
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin request permit transaction: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin request permit transaction", &error))?;
         let limits = tx
             .query_opt(
                 "SELECT global_concurrency, origin_concurrency,
@@ -257,7 +257,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 FOR UPDATE",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("lock shared request policy: {error}")))?
+            .map_err(|error| Error::database("lock shared request policy", &error))?
             .ok_or_else(|| Error::invalid(format!("crawl run {run_id:?} has no request policy")))?;
         let global_limit: i32 = limits.get(0);
         let default_origin_limit: i32 = limits.get(1);
@@ -290,14 +290,14 @@ impl FrontierStore {
                AND expires_at <= clock_timestamp()",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("reclaim expired request permits: {error}")))?;
+        .map_err(|error| Error::database("reclaim expired request permits", &error))?;
         tx.execute(
             "DELETE FROM scout_crawl_request_permits
              WHERE crawl_run_id = $1 AND status = 'pending'
                AND pending_deadline <= clock_timestamp()",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("expire pending request permits: {error}")))?;
+        .map_err(|error| Error::database("expire pending request permits", &error))?;
 
         let prior = tx
             .query_opt(
@@ -307,10 +307,10 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 AND request_id = $2",
                 &[&run_id, &request_id],
             )
-            .map_err(|error| Error::storage(format!("read request permit: {error}")))?;
+            .map_err(|error| Error::database("read request permit", &error))?;
         if pending_only && prior.is_none() {
             tx.commit().map_err(|error| {
-                Error::storage(format!("commit cancelled request grant lookup: {error}"))
+                Error::database("commit cancelled request grant lookup", &error)
             })?;
             return Ok(None);
         }
@@ -328,7 +328,7 @@ impl FrontierStore {
             let status: String = row.get(5);
             if pending_only && status != "pending" {
                 tx.commit().map_err(|error| {
-                    Error::storage(format!("commit inactive request grant lookup: {error}"))
+                    Error::database("commit inactive request grant lookup", &error)
                 })?;
                 return Ok(None);
             }
@@ -343,13 +343,13 @@ impl FrontierStore {
                         row.get(6),
                     )?;
                     tx.commit().map_err(|error| {
-                        Error::storage(format!("commit existing request permit: {error}"))
+                        Error::database("commit existing request permit", &error)
                     })?;
                     return Ok(Some(PermitDecision::Acquired(grant)));
                 }
                 "completed" => {
                     tx.commit().map_err(|error| {
-                        Error::storage(format!("commit completed request lookup: {error}"))
+                        Error::database("commit completed request lookup", &error)
                     })?;
                     return Ok(Some(PermitDecision::AlreadyCompleted));
                 }
@@ -366,7 +366,7 @@ impl FrontierStore {
                         &[&run_id, &request_id, &permit_lifetime_ms],
                     )
                     .map_err(|error| {
-                        Error::storage(format!("renew pending request permit: {error}"))
+                        Error::database("renew pending request permit", &error)
                     })?;
                 }
                 "cancelled" => return Err(Error::safety("request permit was cancelled")),
@@ -383,7 +383,7 @@ impl FrontierStore {
                      WHERE crawl_run_id = $1 AND status = 'pending'",
                     &[&run_id],
                 )
-                .map_err(|error| Error::storage(format!("count pending request permits: {error}")))?
+                .map_err(|error| Error::database("count pending request permits", &error))?
                 .get(0);
             if pending >= i64::from(max_pending) {
                 return Err(Error::safety("pending request limit exceeded"));
@@ -404,7 +404,7 @@ impl FrontierStore {
                     &permit_lifetime_ms,
                 ],
             )
-            .map_err(|error| Error::storage(format!("queue request permit: {error}")))?;
+            .map_err(|error| Error::database("queue request permit", &error))?;
         }
 
         if let Some(task) = task {
@@ -424,7 +424,7 @@ impl FrontierStore {
                     &task.lease_epoch,
                 ],
             )
-            .map_err(|error| Error::storage(format!("bind request wait to task lease: {error}")))?;
+            .map_err(|error| Error::database("bind request wait to task lease", &error))?;
         }
 
         if total_attempts >= max_attempts {
@@ -433,12 +433,9 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 AND request_id = $2 AND status = 'pending'",
                 &[&run_id, &request_id],
             )
-            .map_err(|error| {
-                Error::storage(format!("remove request beyond attempt cap: {error}"))
-            })?;
-            tx.commit().map_err(|error| {
-                Error::storage(format!("commit request attempt limit cleanup: {error}"))
-            })?;
+            .map_err(|error| Error::database("remove request beyond attempt cap", &error))?;
+            tx.commit()
+                .map_err(|error| Error::database("commit request attempt limit cleanup", &error))?;
             return Err(Error::safety("request attempt limit exceeded"));
         }
 
@@ -477,18 +474,16 @@ impl FrontierStore {
                     &last_schedule_key,
                 ],
             )
-            .map_err(|error| Error::storage(format!("select fair request permit: {error}")))?;
+            .map_err(|error| Error::database("select fair request permit", &error))?;
         let Some(candidate) = candidate else {
-            tx.commit().map_err(|error| {
-                Error::storage(format!("commit queued request permit: {error}"))
-            })?;
+            tx.commit()
+                .map_err(|error| Error::database("commit queued request permit", &error))?;
             return Ok(Some(PermitDecision::Waiting(Duration::from_millis(25))));
         };
         let selected_id: String = candidate.get(0);
         if selected_id != request_id {
-            tx.commit().map_err(|error| {
-                Error::storage(format!("commit waiting request permit: {error}"))
-            })?;
+            tx.commit()
+                .map_err(|error| Error::database("commit waiting request permit", &error))?;
             return Ok(Some(PermitDecision::Waiting(Duration::from_millis(25))));
         }
         let selected_key: String = candidate.get(1);
@@ -504,7 +499,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 AND status = 'active' AND origin = $2",
                 &[&run_id, &selected_origin],
             )
-            .map_err(|error| Error::storage(format!("count active origin requests: {error}")))?
+            .map_err(|error| Error::database("count active origin requests", &error))?
             .get(0);
         tx.execute(
             "UPDATE scout_crawl_request_permits
@@ -513,14 +508,14 @@ impl FrontierStore {
              WHERE crawl_run_id = $1 AND request_id = $2 AND status = 'pending'",
             &[&run_id, &request_id, &permit_lifetime_ms],
         )
-        .map_err(|error| Error::storage(format!("activate request permit: {error}")))?;
+        .map_err(|error| Error::database("activate request permit", &error))?;
         tx.execute(
             "UPDATE scout_crawl_request_policy
              SET total_attempts = total_attempts + 1, last_schedule_key = $2
              WHERE crawl_run_id = $1",
             &[&run_id, &selected_key],
         )
-        .map_err(|error| Error::storage(format!("advance request scheduler: {error}")))?;
+        .map_err(|error| Error::database("advance request scheduler", &error))?;
         tx.execute(
             "INSERT INTO scout_crawl_request_spacing(crawl_run_id, schedule_key, next_allowed_at)
              VALUES ($1, $2, clock_timestamp() + ($3::BIGINT * interval '1 millisecond'))
@@ -528,7 +523,7 @@ impl FrontierStore {
              SET next_allowed_at = EXCLUDED.next_allowed_at",
             &[&run_id, &selected_origin, &origin_spacing_ms],
         )
-        .map_err(|error| Error::storage(format!("persist origin start spacing: {error}")))?;
+        .map_err(|error| Error::database("persist origin start spacing", &error))?;
         if selected_key != selected_origin {
             let group_spacing_ms: i64 = tx
                 .query_one(
@@ -537,7 +532,7 @@ impl FrontierStore {
                  WHERE crawl_run_id=$1 AND schedule_key=$2",
                     &[&run_id, &selected_key, &default_spacing_ms],
                 )
-                .map_err(|error| Error::storage(format!("read politeness group spacing: {error}")))?
+                .map_err(|error| Error::database("read politeness group spacing", &error))?
                 .get(0);
             tx.execute(
                 "INSERT INTO scout_crawl_request_spacing(crawl_run_id, schedule_key, next_allowed_at)
@@ -546,7 +541,7 @@ impl FrontierStore {
                  SET next_allowed_at = EXCLUDED.next_allowed_at",
                 &[&run_id, &selected_key, &group_spacing_ms],
             )
-            .map_err(|error| Error::storage(format!("persist politeness group spacing: {error}")))?;
+            .map_err(|error| Error::database("persist politeness group spacing", &error))?;
         }
         let permit_id: i64 = tx
             .query_one(
@@ -554,7 +549,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 AND request_id = $2",
                 &[&run_id, &request_id],
             )
-            .map_err(|error| Error::storage(format!("read activated request permit: {error}")))?
+            .map_err(|error| Error::database("read activated request permit", &error))?
             .get(0);
         let row = tx
             .query_one(
@@ -562,7 +557,7 @@ impl FrontierStore {
                  FROM scout_crawl_request_permits WHERE permit_id = $1",
                 &[&permit_id],
             )
-            .map_err(|error| Error::storage(format!("read request permit expiry: {error}")))?;
+            .map_err(|error| Error::database("read request permit expiry", &error))?;
         let grant = request_permit_grant(
             &mut tx,
             run_id,
@@ -573,7 +568,7 @@ impl FrontierStore {
         )?;
         debug_assert!(active_origin < i64::from(selected_origin_limit));
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit request permit: {error}")))?;
+            .map_err(|error| Error::database("commit request permit", &error))?;
         // Origins are limited to the configured Sources and kinds to page/robots/sitemap.
         crate::observability::metrics::ORIGIN_REQUESTS.inc(&[&selected_origin, request_kind]);
         Ok(Some(PermitDecision::Acquired(grant)))
@@ -582,7 +577,7 @@ impl FrontierStore {
     /// RPC waiters vanish on coordinator restart. Never clear active HTTP permits here.
     pub(crate) fn clear_pending_request_waits(&mut self, run_id: &str) -> Result<(), Error> {
         self.client.execute("DELETE FROM scout_crawl_request_permits WHERE crawl_run_id=$1 AND status='pending'", &[&run_id])
-            .map_err(|error| Error::storage(format!("clear disconnected request waits: {error}")))?;
+            .map_err(|error| Error::database("clear disconnected request waits", &error))?;
         Ok(())
     }
 
@@ -602,7 +597,7 @@ impl FrontierStore {
                AND request.status='pending' AND task.task_id=$3 AND task.crawl_run_id=$1
                AND task.status='leased' AND task.lease_owner=$4 AND task.lease_epoch=$5",
             &[&task.crawl_run_id, &request_ids, &task.task_id, &task.lease_owner, &task.lease_epoch])
-            .map_err(|error| Error::storage(format!("bind queued requests to task lease: {error}")))?;
+            .map_err(|error| Error::database("bind queued requests to task lease", &error))?;
         Ok(())
     }
 
@@ -612,9 +607,10 @@ impl FrontierStore {
         task: &super::ClaimedTask,
         request_id: &str,
     ) -> Result<bool, Error> {
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin pending request lease refresh: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin pending request lease refresh", &error))?;
         if !super::lock_live_task(&mut tx, task)? {
             return Ok(false);
         }
@@ -625,7 +621,7 @@ impl FrontierStore {
                  FOR UPDATE",
                 &[&task.crawl_run_id, &request_id, &task.lease_owner],
             )
-            .map_err(|error| Error::storage(format!("lock pending request wait: {error}")))?;
+            .map_err(|error| Error::database("lock pending request wait", &error))?;
         if request.is_none() || !super::task_lease_is_live_locked(&mut tx, task)? {
             return Ok(false);
         }
@@ -648,10 +644,9 @@ impl FrontierStore {
                     &task.lease_epoch,
                 ],
             )
-            .map_err(|error| Error::storage(format!("refresh pending request lease: {error}")))?;
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit pending request lease refresh: {error}"))
-        })?;
+            .map_err(|error| Error::database("refresh pending request lease", &error))?;
+        tx.commit()
+            .map_err(|error| Error::database("commit pending request lease refresh", &error))?;
         Ok(changed == 1)
     }
 
@@ -662,7 +657,7 @@ impl FrontierStore {
     ) -> Result<Vec<String>, Error> {
         self.client.query("SELECT ids.id FROM unnest($2::TEXT[]) AS ids(id) LEFT JOIN scout_crawl_request_permits AS request ON request.crawl_run_id=$1 AND request.request_id=ids.id WHERE request.request_id IS NULL OR (request.status='pending' AND request.pending_deadline<=clock_timestamp())", &[&run_id, &request_ids])
             .map(|rows| rows.into_iter().map(|row| row.get(0)).collect())
-            .map_err(|error| Error::storage(format!("read expired request waits: {error}")))
+            .map_err(|error| Error::database("read expired request waits", &error))
     }
 
     /// One eligible request, using exactly the durable round-robin ordering of permit grants.
@@ -682,7 +677,7 @@ impl FrontierStore {
                       request.schedule_key, request.queued_at, request.request_id LIMIT 1",
             &[&run_id])
             .map(|row| row.map(|row| row.get(0)))
-            .map_err(|error| Error::storage(format!("select queued request notification: {error}")))
+            .map_err(|error| Error::database("select queued request notification", &error))
     }
 
     pub(crate) fn dispatch_clock_ms(&mut self) -> Result<i64, Error> {
@@ -692,7 +687,7 @@ impl FrontierStore {
                 &[],
             )
             .map(|row| row.get(0))
-            .map_err(|error| Error::storage(format!("read dispatcher clock: {error}")))
+            .map_err(|error| Error::database("read dispatcher clock", &error))
     }
 
     /// Deadline-driven dispatcher wakeup. Events handle earlier completions and new work.
@@ -717,7 +712,7 @@ impl FrontierStore {
                UNION ALL SELECT created_at+($5::BIGINT*interval '1 second') FROM scout_crawl_runs WHERE $2 AND crawl_run_id=$1
              ) deadlines", &[&run_id, &claims, &permits, &excluded_sources, &duration, &reference_unix_ms])
             .map(|row| row.get::<_, Option<i64>>(0).map(|millis| Duration::from_millis(millis.max(1) as u64)))
-            .map_err(|error| Error::storage(format!("read scheduling deadline: {error}")))
+            .map_err(|error| Error::database("read scheduling deadline", &error))
     }
 
     /// Remove a queued request after worker cancellation; active permits require report/recovery.
@@ -728,15 +723,16 @@ impl FrontierStore {
         request_id: &str,
     ) -> Result<bool, Error> {
         let _measurement = crate::distributed::metrics::DatabaseScope::new("cancel_request_wait");
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin pending request cancellation: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin pending request cancellation", &error))?;
         tx.query_opt(
             "SELECT crawl_run_id FROM scout_crawl_request_policy
              WHERE crawl_run_id = $1 FOR UPDATE",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("lock shared request policy: {error}")))?
+        .map_err(|error| Error::database("lock shared request policy", &error))?
         .ok_or_else(|| Error::invalid(format!("crawl run {run_id:?} has no request policy")))?;
         let changed = tx
             .execute(
@@ -745,11 +741,26 @@ impl FrontierStore {
                    AND status = 'pending'",
                 &[&run_id, &worker_id, &request_id],
             )
-            .map_err(|error| Error::storage(format!("cancel queued request permit: {error}")))?;
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit pending request cancellation: {error}"))
-        })?;
+            .map_err(|error| Error::database("cancel queued request permit", &error))?;
+        tx.commit()
+            .map_err(|error| Error::database("commit pending request cancellation", &error))?;
         Ok(changed == 1)
+    }
+
+    /// Remove a queued request that no connected RPC waits for. A repeated RPC queues it again.
+    pub(crate) fn discard_orphaned_request_wait(
+        &mut self,
+        run_id: &str,
+        request_id: &str,
+    ) -> Result<(), Error> {
+        self.client
+            .execute(
+                "DELETE FROM scout_crawl_request_permits
+                 WHERE crawl_run_id = $1 AND request_id = $2 AND status = 'pending'",
+                &[&run_id, &request_id],
+            )
+            .map(|_| ())
+            .map_err(|error| Error::database("discard orphaned request wait", &error))
     }
 
     #[cfg(test)]
@@ -776,15 +787,16 @@ impl FrontierStore {
         validate_request_identity(outcome, "request outcome")?;
         let _measurement =
             crate::distributed::metrics::DatabaseScope::new("release_request_permit");
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin request release transaction: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin request release transaction", &error))?;
         tx.query_opt(
             "SELECT crawl_run_id FROM scout_crawl_request_policy
              WHERE crawl_run_id = $1 FOR UPDATE",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("lock shared request policy: {error}")))?
+        .map_err(|error| Error::database("lock shared request policy", &error))?
         .ok_or_else(|| Error::invalid(format!("crawl run {run_id:?} has no request policy")))?;
         tx.execute(
             "UPDATE scout_crawl_request_permits
@@ -793,7 +805,7 @@ impl FrontierStore {
                AND expires_at <= clock_timestamp()",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("reclaim expired request permits: {error}")))?;
+        .map_err(|error| Error::database("reclaim expired request permits", &error))?;
         let released = tx
             .query_opt(
                 "UPDATE scout_crawl_request_permits
@@ -803,12 +815,12 @@ impl FrontierStore {
                  RETURNING origin",
                 &[&run_id, &worker_id, &permit_id, &outcome],
             )
-            .map_err(|error| Error::storage(format!("release request permit: {error}")))?;
+            .map_err(|error| Error::database("release request permit", &error))?;
         if let Some(row) = released {
             let origin: String = row.get(0);
             super::throttle::record_outcome(&mut tx, run_id, &origin, outcome, retry_after_ms)?;
             tx.commit()
-                .map_err(|error| Error::storage(format!("commit request release: {error}")))?;
+                .map_err(|error| Error::database("commit request release", &error))?;
             return Ok(true);
         }
         let already_reported = tx
@@ -818,11 +830,10 @@ impl FrontierStore {
                    AND status = 'completed'",
                 &[&run_id, &worker_id, &permit_id],
             )
-            .map_err(|error| Error::storage(format!("read released request permit: {error}")))?
+            .map_err(|error| Error::database("read released request permit", &error))?
             .is_some_and(|row| row.get::<_, Option<String>>(0).as_deref() == Some(outcome));
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit duplicate request release: {error}"))
-        })?;
+        tx.commit()
+            .map_err(|error| Error::database("commit duplicate request release", &error))?;
         Ok(already_reported)
     }
 }
@@ -899,7 +910,7 @@ fn request_permit_grant(
              WHERE crawl_run_id = $1 AND status = 'active'",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("count active requests: {error}")))?
+        .map_err(|error| Error::database("count active requests", &error))?
         .get(0);
     let active_origin: i64 = tx
         .query_one(
@@ -907,7 +918,7 @@ fn request_permit_grant(
              WHERE crawl_run_id = $1 AND status = 'active' AND origin = $2",
             &[&run_id, &origin],
         )
-        .map_err(|error| Error::storage(format!("count active origin requests: {error}")))?
+        .map_err(|error| Error::database("count active origin requests", &error))?
         .get(0);
     Ok(RequestPermitGrant {
         permit_id,

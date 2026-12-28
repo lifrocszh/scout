@@ -213,9 +213,8 @@ struct StoredPolicy {
 
 impl RecrawlPolicyStore {
     pub(crate) fn connect(database_url: &str) -> Result<Self, Error> {
-        let client = Client::connect(database_url, NoTls).map_err(|error| {
-            Error::storage(format!("connect recrawl policy PostgreSQL: {error}"))
-        })?;
+        let client = Client::connect(database_url, NoTls)
+            .map_err(|error| Error::database("connect recrawl policy PostgreSQL", &error))?;
         Ok(Self { client })
     }
 
@@ -732,20 +731,24 @@ impl RecrawlPolicyStore {
     }
 
     /// Advance due times only after the associated coordinator run completed.
+    /// Advance and release the Sources claimed by a completed run. `repeated` says that the
+    /// outcome of an earlier call is unknown: released claims then mean that it committed.
     pub(crate) fn complete_scheduled_run(
         &mut self,
         run_id: &str,
         stop_reason: &str,
+        repeated: bool,
     ) -> Result<(), Error> {
-        let mut tx = self.client.transaction().map_err(|error| {
-            Error::storage(format!("begin scheduled Source completion: {error}"))
-        })?;
+        let mut tx = self
+            .client
+            .transaction()
+            .map_err(|error| Error::database("begin scheduled Source completion", &error))?;
         let selected_count: i64 = tx
             .query_one(
                 "SELECT count(*) FROM scout_scheduled_run_sources WHERE crawl_run_id=$1",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("count persisted scheduled Sources: {error}")))?
+            .map_err(|error| Error::database("count persisted scheduled Sources", &error))?
             .get(0);
         let updated = tx
             .execute(
@@ -766,18 +769,18 @@ impl RecrawlPolicyStore {
                 &[&run_id, &stop_reason],
             )
             .map_err(|error| {
-                Error::storage(format!(
-                    "advance completed scheduled Source intervals: {error}"
-                ))
+                Error::database("advance completed scheduled Source intervals", &error)
             })?;
+        if repeated && updated == 0 {
+            return Ok(());
+        }
         if updated as i64 != selected_count {
             return Err(Error::not_ready(
                 "scheduled Source completion claims do not match the persisted run scope",
             ));
         }
-        tx.commit().map_err(|error| {
-            Error::storage(format!("commit scheduled Source completion: {error}"))
-        })?;
+        tx.commit()
+            .map_err(|error| Error::database("commit scheduled Source completion", &error))?;
         Ok(())
     }
 
@@ -1822,4 +1825,81 @@ fn scope_policy_version(
 ) -> String {
     let material = format!("{previous}\n{scope_sha256}\n{interval_hours:.3}\n{recommendation_id}");
     format!("sha256:{}", sha256_hex(material.as_bytes()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::distributed::frontier::FrontierStore;
+    use crate::storage::new_run_id;
+
+    #[test]
+    #[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+    fn postgres_scheduled_completion_can_be_repeated_after_a_lost_commit() {
+        let database_url = std::env::var("SCOUT_TEST_DATABASE_URL")
+            .expect("set SCOUT_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut frontier = FrontierStore::connect(&database_url).unwrap();
+        frontier.apply_migrations().unwrap();
+        let run_id = new_run_id();
+        let digest = sha256_hex(run_id.as_bytes());
+        frontier.ensure_run(&run_id, &digest).unwrap();
+        let mut store = RecrawlPolicyStore::connect(&database_url).unwrap();
+        store
+            .client
+            .execute(
+                "INSERT INTO scout_source_recrawl_policy(source_id, scope_sha256, policy_version,
+                     current_interval_hours, minimum_interval_hours, maximum_interval_hours,
+                     claimed_run_id, updated_by)
+                 VALUES ($1, $2, 'v1', 24, 1, 48, $1, 'test')",
+                &[&run_id, &digest],
+            )
+            .unwrap();
+        store
+            .client
+            .execute(
+                "INSERT INTO scout_scheduled_run_sources(crawl_run_id, source_id, scope_sha256,
+                     interval_hours, work_completed)
+                 VALUES ($1, $1, $2, 24, TRUE)",
+                &[&run_id, &digest],
+            )
+            .unwrap();
+
+        // Nothing committed yet: a repeated call still does the work.
+        store
+            .complete_scheduled_run(&run_id, "frontier_exhausted", true)
+            .unwrap();
+        let released: (Option<String>, String) = store
+            .client
+            .query_one(
+                "SELECT claimed_run_id, last_scheduled_run_id FROM scout_source_recrawl_policy
+                 WHERE source_id = $1",
+                &[&run_id],
+            )
+            .map(|row| (row.get(0), row.get(1)))
+            .unwrap();
+        assert_eq!(released, (None, run_id.clone()));
+        // It committed: only a call that knows it is a repetition accepts that.
+        store
+            .complete_scheduled_run(&run_id, "frontier_exhausted", true)
+            .unwrap();
+        let error = store
+            .complete_scheduled_run(&run_id, "frontier_exhausted", false)
+            .unwrap_err();
+        assert_eq!(error.code, "not_ready");
+
+        store
+            .client
+            .execute(
+                "DELETE FROM scout_source_recrawl_policy WHERE source_id = $1",
+                &[&run_id],
+            )
+            .unwrap();
+        store
+            .client
+            .execute(
+                "DELETE FROM scout_crawl_runs WHERE crawl_run_id = $1",
+                &[&run_id],
+            )
+            .unwrap();
+    }
 }

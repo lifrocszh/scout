@@ -53,7 +53,7 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin capture acceptance: {error}")))?;
+            .map_err(|error| Error::database("begin capture acceptance", &error))?;
 
         // Only discoveries consume frontier capacity. Page-only completions avoid the fair
         // scheduler cursor lock; discovery admission still serializes with claims/sitemaps.
@@ -64,7 +64,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 FOR UPDATE",
                 &[&task.crawl_run_id],
             )
-            .map_err(|error| Error::storage(format!("lock capture frontier: {error}")))?
+            .map_err(|error| Error::database("lock capture frontier", &error))?
             .ok_or_else(|| Error::storage("crawl task scheduler is missing"))?;
             crate::distributed::metrics::completion_phase("postgres_scheduler_lock_wait", started);
         }
@@ -77,7 +77,7 @@ impl FrontierStore {
                  FROM scout_crawl_tasks WHERE task_id = $1 FOR UPDATE",
                 &[&task.task_id],
             )
-            .map_err(|error| Error::storage(format!("lock capture task: {error}")))?;
+            .map_err(|error| Error::database("lock capture task", &error))?;
         crate::distributed::metrics::completion_phase("postgres_task_lock_wait", started);
         let Some(row) = row else {
             return Ok(CompletionAcceptance::Stale);
@@ -98,7 +98,7 @@ impl FrontierStore {
                  FROM scout_crawl_task_results WHERE task_id = $1",
                 &[&task.task_id],
             )
-            .map_err(|error| Error::storage(format!("read accepted task result: {error}")))?;
+            .map_err(|error| Error::database("read accepted task result", &error))?;
         if let Some(prior) = prior {
             if prior.get::<_, i64>(2) != task.lease_epoch
                 || prior.get::<_, String>(1) != task.lease_owner
@@ -116,9 +116,8 @@ impl FrontierStore {
                 .map_err(|_| Error::storage("accepted discovery count is invalid"))?;
             let rejected_discovered_count = usize::try_from(prior.get::<_, i64>(5))
                 .map_err(|_| Error::storage("rejected discovery count is invalid"))?;
-            tx.commit().map_err(|error| {
-                Error::storage(format!("finish duplicate capture acceptance: {error}"))
-            })?;
+            tx.commit()
+                .map_err(|error| Error::database("finish duplicate capture acceptance", &error))?;
             return Ok(CompletionAcceptance::Duplicate {
                 accepted_discovered_count,
                 rejected_discovered_count,
@@ -145,7 +144,7 @@ impl FrontierStore {
                         &capture.content_hash,
                     ],
                 )
-                .map_err(|error| Error::storage(format!("read unique content group: {error}")))?;
+                .map_err(|error| Error::database("read unique content group", &error))?;
             crate::distributed::metrics::completion_phase(
                 "postgres_content_group_lock_wait",
                 started,
@@ -167,7 +166,7 @@ impl FrontierStore {
                     &identity_bytes,
                 ],
             )
-            .map_err(|error| Error::storage(format!("record unique content group: {error}")))?;
+            .map_err(|error| Error::database("record unique content group", &error))?;
         }
 
         let (accepted_discovered_count, rejected_discovered_count, persisted_discoveries) =
@@ -219,7 +218,7 @@ impl FrontierStore {
                     &rejection_reason,
                 ],
             )
-            .map_err(|error| Error::storage(format!("persist accepted task result: {error}")))?
+            .map_err(|error| Error::database("persist accepted task result", &error))?
             .get(0);
         if let Some(capture) = capture {
             let body_size = u64::try_from(capture.body_size)
@@ -246,12 +245,12 @@ impl FrontierStore {
                    AND lease_deadline > clock_timestamp()",
                 &[&task.task_id, &task.lease_owner, &task.lease_epoch],
             )
-            .map_err(|error| Error::storage(format!("complete accepted task: {error}")))?;
+            .map_err(|error| Error::database("complete accepted task", &error))?;
         if completed != 1 {
             return Ok(CompletionAcceptance::Stale);
         }
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit accepted task result: {error}")))?;
+            .map_err(|error| Error::database("commit accepted task result", &error))?;
         Ok(CompletionAcceptance::Accepted {
             accepted_discovered_count: usize::try_from(accepted_discovered_count)
                 .map_err(|_| Error::storage("accepted discovery count is invalid"))?,
@@ -272,7 +271,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 GROUP BY source_id",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("count accepted content groups: {error}")))?;
+            .map_err(|error| Error::database("count accepted content groups", &error))?;
         rows.into_iter()
             .map(|row| {
                 let count = usize::try_from(row.get::<_, i64>(1))
@@ -297,7 +296,7 @@ impl FrontierStore {
                  ORDER BY task_id LIMIT $3",
                 &[&run_id, &after_task_id, &limit],
             )
-            .map_err(|error| Error::storage(format!("read accepted capture batch: {error}")))?;
+            .map_err(|error| Error::database("read accepted capture batch", &error))?;
         rows.into_iter()
             .map(|row| {
                 Ok(AcceptedCaptureRecord {
@@ -346,7 +345,7 @@ fn enqueue_discovered_in(
                  ) VALUES ($1, $2, $3, $4, $5, $6, $7)
                  ON CONFLICT (crawl_run_id, source_id, normalized_url) DO NOTHING",
             )
-            .map_err(|error| Error::storage(format!("enqueue discovered crawl URL: {error}")))?,
+            .map_err(|error| Error::database("enqueue discovered crawl URL", &error))?,
         ),
     };
     tx.execute(
@@ -362,7 +361,7 @@ fn enqueue_discovered_in(
         ],
     )
     .map(|count| count > 0)
-    .map_err(|error| Error::storage(format!("enqueue discovered crawl URL: {error}")))
+    .map_err(|error| Error::database("enqueue discovered crawl URL", &error))
 }
 
 /// Caller holds the run scheduler lock; shared by capture and sitemap acceptance.
@@ -383,7 +382,7 @@ pub(super) fn enqueue_bounded_discoveries(
          WHERE crawl_run_id = $1 AND status IN ('pending', 'leased')",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("count capture frontier: {error}")))?
+        .map_err(|error| Error::database("count capture frontier", &error))?
         .get(0);
     let mut accepted_discovered_count = 0_i64;
     let mut rejected_discovered_count = initially_rejected;

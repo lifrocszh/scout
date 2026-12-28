@@ -1,7 +1,10 @@
 use crate::error::Error;
 use crate::storage::sha256_hex;
-use postgres::{Client, NoTls};
+use postgres::{Client, Config, NoTls};
 use std::time::Duration;
+
+/// Bounds a connection attempt unless the database URL sets its own `connect_timeout`.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATION_V1: &str = include_str!("../../migrations/0001_durable_crawl_frontier.sql");
 const MIGRATION_V2: &str = include_str!("../../migrations/0002_shared_request_policy.sql");
@@ -285,6 +288,7 @@ pub(crate) enum RobotsDecision {
 
 pub(crate) struct FrontierStore {
     client: Client,
+    database: Config,
 }
 
 /// Lock and revalidate the full durable lease identity inside a caller's transaction.
@@ -311,7 +315,7 @@ pub(crate) fn lock_live_task(
                 &task.lease_epoch,
             ],
         )
-        .map_err(|error| Error::storage(format!("lock request task lease: {error}")))?;
+        .map_err(|error| Error::database("lock request task lease", &error))?;
     if locked.is_none() {
         return Ok(false);
     }
@@ -342,7 +346,7 @@ pub(crate) fn task_lease_is_live_locked(
         ],
     )
     .map(|row| row.is_some())
-    .map_err(|error| Error::storage(format!("recheck request task lease deadline: {error}")))
+    .map_err(|error| Error::database("recheck request task lease deadline", &error))
 }
 
 pub(crate) mod analytics;
@@ -363,18 +367,37 @@ mod throttle;
 
 impl FrontierStore {
     pub(crate) fn connect(database_url: &str) -> Result<Self, Error> {
-        let client = Client::connect(database_url, NoTls)
-            .map_err(|error| Error::storage(format!("connect coordinator PostgreSQL: {error}")))?;
-        Ok(Self { client })
+        let context = "connect coordinator PostgreSQL";
+        let mut database = database_url
+            .parse::<Config>()
+            .map_err(|error| Error::database(context, &error))?;
+        if database.get_connect_timeout().is_none() {
+            database.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
+        }
+        let client = database
+            .connect(NoTls)
+            .map_err(|error| Error::database(context, &error))?;
+        Ok(Self { client, database })
+    }
+
+    /// Replace a connection that an earlier operation found closed.
+    pub(crate) fn reconnect_if_closed(&mut self) -> Result<(), Error> {
+        if self.client.is_closed() {
+            self.client = self
+                .database
+                .connect(NoTls)
+                .map_err(|error| Error::database("reconnect coordinator PostgreSQL", &error))?;
+        }
+        Ok(())
     }
 
     pub(crate) fn apply_migrations(&mut self) -> Result<(), Error> {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin frontier migration: {error}")))?;
+            .map_err(|error| Error::database("begin frontier migration", &error))?;
         tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK])
-            .map_err(|error| Error::storage(format!("lock frontier migrations: {error}")))?;
+            .map_err(|error| Error::database("lock frontier migrations", &error))?;
         tx.batch_execute(
             "CREATE TABLE IF NOT EXISTS scout_schema_migrations (
                  version INTEGER PRIMARY KEY,
@@ -383,11 +406,11 @@ impl FrontierStore {
                  applied_at TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp()
              )",
         )
-        .map_err(|error| Error::storage(format!("create migration ledger: {error}")))?;
+        .map_err(|error| Error::database("create migration ledger", &error))?;
 
         let applied = tx
             .query("SELECT version, checksum FROM scout_schema_migrations", &[])
-            .map_err(|error| Error::storage(format!("read migration ledger: {error}")))?;
+            .map_err(|error| Error::database("read migration ledger", &error))?;
         for row in &applied {
             let version: i32 = row.get(0);
             if version > REQUEST_MIGRATION.last().expect("migration list nonempty").0 {
@@ -419,7 +442,7 @@ impl FrontierStore {
             })?;
         }
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit frontier migration: {error}")))
+            .map_err(|error| Error::database("commit frontier migration", &error))
     }
 }
 

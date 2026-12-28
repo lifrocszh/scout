@@ -29,7 +29,7 @@ pub(super) fn fail_coordinator(state: &CoordinatorState, message: &str) -> u128 
         let run_id = &state.context.run_id;
         let _ = state
             .frontier
-            .with_store(|frontier| frontier.mark_run_failed(run_id));
+            .with_store(|frontier| frontier.mark_run_failed(run_id).map_err(to_status));
         emit_shared(
             &state.context.events,
             "coordinator.failed",

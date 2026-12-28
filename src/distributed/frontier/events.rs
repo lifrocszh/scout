@@ -465,13 +465,13 @@ impl FrontierStore {
         let mut tx = self
             .client
             .transaction()
-            .map_err(|error| Error::storage(format!("begin Crawl completion: {error}")))?;
+            .map_err(|error| Error::database("begin Crawl completion", &error))?;
         tx.query_opt(
             "SELECT crawl_run_id FROM scout_crawl_task_scheduler
              WHERE crawl_run_id = $1 FOR UPDATE",
             &[&run_id],
         )
-        .map_err(|error| Error::storage(format!("lock Crawl scheduler for completion: {error}")))?
+        .map_err(|error| Error::database("lock Crawl scheduler for completion", &error))?
         .ok_or_else(|| Error::storage("crawl task scheduler is missing"))?;
         let run = tx
             .query_opt(
@@ -479,7 +479,7 @@ impl FrontierStore {
                  WHERE crawl_run_id = $1 FOR UPDATE",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("lock Crawl run for completion: {error}")))?;
+            .map_err(|error| Error::database("lock Crawl run for completion", &error))?;
         let Some(run) = run else {
             return Err(Error::storage(format!(
                 "crawl run {run_id:?} does not exist"
@@ -497,7 +497,7 @@ impl FrontierStore {
                    AND lease_deadline > clock_timestamp()",
                 &[&run_id],
             )
-            .map_err(|error| Error::storage(format!("check live Crawl leases: {error}")))?
+            .map_err(|error| Error::database("check live Crawl leases", &error))?
             .get(0);
         if live_leases > 0 {
             return Ok(false);
@@ -509,7 +509,7 @@ impl FrontierStore {
                      WHERE crawl_run_id=$1 AND status IN ('pending','leased')",
                     &[&run_id],
                 )
-                .map_err(|error| Error::storage(format!("check global Crawl frontier: {error}")))?
+                .map_err(|error| Error::database("check global Crawl frontier", &error))?
                 .get(0);
             if unfinished > 0 {
                 return Ok(false);
@@ -521,9 +521,7 @@ impl FrontierStore {
                  WHERE crawl_run_id=$1 AND source_id=ANY($2::TEXT[])",
                 &[&run_id, &completed_source_ids],
             )
-            .map_err(|error| {
-                Error::storage(format!("validate completed scheduled Sources: {error}"))
-            })?
+            .map_err(|error| Error::database("validate completed scheduled Sources", &error))?
             .get(0);
         if completed_memberships != completed_source_ids.len() as i64 {
             return Err(Error::invalid(
@@ -536,7 +534,7 @@ impl FrontierStore {
              WHERE crawl_run_id=$1",
             &[&run_id, &completed_source_ids, &stop_reason],
         )
-        .map_err(|error| Error::storage(format!("persist scheduled Source completion: {error}")))?;
+        .map_err(|error| Error::database("persist scheduled Source completion", &error))?;
         let completed_at: String = tx
             .query_one(
                 "UPDATE scout_crawl_runs
@@ -546,7 +544,7 @@ impl FrontierStore {
                                    'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')",
                 &[&run_id, &stop_reason],
             )
-            .map_err(|error| Error::storage(format!("persist Crawl completion: {error}")))?
+            .map_err(|error| Error::database("persist Crawl completion", &error))?
             .get(0);
         let event = CrawlEvent::CrawlCompleted(CrawlCompleted {
             event_id: format!("crawl-completed.v1:{run_id}"),
@@ -558,7 +556,7 @@ impl FrontierStore {
         });
         insert_event(&mut tx, &event, "run")?;
         tx.commit()
-            .map_err(|error| Error::storage(format!("commit Crawl completion: {error}")))?;
+            .map_err(|error| Error::database("commit Crawl completion", &error))?;
         Ok(true)
     }
 
@@ -694,7 +692,7 @@ fn insert_event(
                 &payload_sha256,
             ],
         )
-        .map_err(|error| Error::storage(format!("persist Crawl event: {error}")))?;
+        .map_err(|error| Error::database("persist Crawl event", &error))?;
     if inserted == 0 {
         let existing = tx
             .query_one(
@@ -702,7 +700,7 @@ fn insert_event(
                  WHERE crawl_run_id = $1 AND event_type = $2 AND dedupe_key = $3",
                 &[&event.crawl_run_id(), &event.event_type(), &dedupe_key],
             )
-            .map_err(|error| Error::storage(format!("read existing Crawl event: {error}")))?;
+            .map_err(|error| Error::database("read existing Crawl event", &error))?;
         let existing_id: String = existing.get(0);
         let existing_sha256: Option<String> = existing.get(1);
         if existing_id != event.event_id()

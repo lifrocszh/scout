@@ -1,9 +1,10 @@
 //! Bounded synchronous PostgreSQL connections for coordinator control-plane work.
-use super::FrontierStore;
+use super::{FrontierStore, to_status};
 use crate::error::Error;
 use crate::observability::metrics;
 use std::sync::{Condvar, Mutex};
 use std::time::Instant;
+use tonic::Status;
 
 pub(super) struct FrontierPool {
     available: Mutex<Vec<FrontierStore>>,
@@ -46,10 +47,12 @@ impl FrontierPool {
         })
     }
 
+    /// Run `operation` on a live connection, reopening one that a server restart or network
+    /// fault closed.
     pub(super) fn with_store<T>(
         &self,
-        operation: impl FnOnce(&mut FrontierStore) -> T,
-    ) -> (T, u128) {
+        operation: impl FnOnce(&mut FrontierStore) -> Result<T, Status>,
+    ) -> (Result<T, Status>, u128) {
         let waiting = Instant::now();
         let mut available = self.available.lock().expect("frontier pool lock");
         while available.is_empty() {
@@ -65,7 +68,11 @@ impl FrontierPool {
             pool: self,
             store: Some(store),
         };
-        let result = operation(checkout.store.as_mut().expect("checked out connection"));
+        let store = checkout.store.as_mut().expect("checked out connection");
+        let result = store
+            .reconnect_if_closed()
+            .map_err(to_status)
+            .and_then(|()| operation(store));
         drop(checkout);
         (result, wait_ns)
     }

@@ -204,13 +204,32 @@ impl ResultPool {
                     while let Some(job) = receiver.blocking_recv() {
                         let mut job = job;
                         let reply = job.reply.take().expect("completion reply");
-                        let result = process(&mut frontier, &config, &run_id, &spool, &events, job);
-                        if let Err(message) = &result
-                            && message.code() == tonic::Code::Internal
+                        // Held until a lost projection is recorded, so that the run cannot
+                        // complete in between.
+                        let accounting = job._accounting.take();
+                        let has_capture = job.capture.is_some();
+                        let result =
+                            frontier
+                                .reconnect_if_closed()
+                                .map_err(to_status)
+                                .and_then(|()| {
+                                    process(&mut frontier, &config, &run_id, &spool, &events, job)
+                                });
+                        if let Err(error) = &result
                             && let Some(state) = state.upgrade()
                         {
-                            super::rpc::fail_coordinator(&state, message.message());
+                            if error.code() == tonic::Code::Internal {
+                                super::rpc::fail_coordinator(&state, error.message());
+                            } else if error.code() == tonic::Code::Unavailable && has_capture {
+                                // PostgreSQL may hold the capture without the spool having it,
+                                // and the worker may not live to repeat the completion.
+                                state
+                                    .context
+                                    .projection_incomplete
+                                    .store(true, Ordering::Relaxed);
+                            }
                         }
+                        drop(accounting);
                         let _ = reply.send(result);
                         // A disconnected caller does not undo a committed result.
                     }
