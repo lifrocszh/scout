@@ -18,6 +18,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Seconds an in-flight task gets to finish after a stop request before its lease is released.
 /// Keep it below the pod's `terminationGracePeriodSeconds`.
@@ -33,7 +34,6 @@ const IDLE_ENV: &str = "SCOUT_WORKER_IDLE_WHEN_DONE";
 /// reject it. Never set it outside a test.
 const STALL_ENV: &str = "SCOUT_FAULT_STALL_FIRST_LEASE_SECS";
 const HEARTBEAT_EVERY: Duration = Duration::from_secs(5);
-const HEARTBEAT_TIMEOUT: Duration = Duration::from_secs(5);
 
 pub(crate) fn run_worker(cli: &Cli) -> i32 {
     let Operation::Worker {
@@ -53,11 +53,15 @@ pub(crate) fn run_worker(cli: &Cli) -> i32 {
     }
 }
 
+mod rpc;
 mod sitemaps;
+
+use rpc::Call;
 
 struct WorkerConfig {
     run_id: String,
     timeout: Duration,
+    lease_for: Duration,
     renew_after: Duration,
     max_body_bytes: usize,
     max_extraction_bytes: usize,
@@ -73,7 +77,7 @@ struct WorkerConfig {
 
 #[derive(Clone)]
 struct WorkerContext {
-    rpc: proto::coordinator_client::CoordinatorClient<tonic::transport::Channel>,
+    rpc: rpc::Coordinator,
     http: reqwest::Client,
     worker_id: String,
     config: Arc<WorkerConfig>,
@@ -83,6 +87,26 @@ struct WorkerContext {
     crawl_finished: Arc<AtomicBool>,
     /// The fault-injection stall ([`STALL_ENV`]); taken by the first task that finishes.
     stall_once: Arc<Mutex<Option<Duration>>>,
+}
+
+/// A lease and when this worker last knew it to be live.
+struct HeldLease {
+    lease: proto::Lease,
+    renewed_at: Instant,
+}
+
+impl HeldLease {
+    fn new(lease: proto::Lease) -> Self {
+        Self {
+            lease,
+            renewed_at: Instant::now(),
+        }
+    }
+
+    /// The coordinator decides; past this time the worker stops asking an unreachable one.
+    fn ends(&self, config: &WorkerConfig) -> Instant {
+        self.renewed_at + config.lease_for
+    }
 }
 
 struct TaskReport {
@@ -131,28 +155,14 @@ fn worker_main(
     let run_id = new_run_id();
     let events = Arc::new(Mutex::new(Events::open(&cli.data_dir, &run_id, "worker")?));
     let endpoint = tonic::transport::Endpoint::from_shared(address.to_owned())
-        .map_err(|error| Error::invalid(format!("invalid coordinator address: {error}")))?
-        .connect_timeout(Duration::from_secs(5));
+        .map_err(|error| Error::invalid(format!("invalid coordinator address: {error}")))?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()
         .map_err(|error| Error::storage(format!("start worker runtime: {error}")))?;
     runtime.block_on(async move {
-        let channel = endpoint
-            .connect()
-            .await
-            .map_err(|error| Error::storage(format!("connect to coordinator: {error}")))?;
-        let mut rpc = proto::coordinator_client::CoordinatorClient::new(channel)
-            .max_decoding_message_size(MAX_RPC_MESSAGE_BYTES)
-            .max_encoding_message_size(MAX_RPC_MESSAGE_BYTES);
-        let registered = rpc
-            .register_worker(proto::RegisterWorkerRequest {
-                worker_id: worker_id.clone(),
-                supported_protocol_versions: vec![PROTOCOL_VERSION],
-            })
-            .await
-            .map_err(|error| Error::invalid(format!("coordinator protocol negotiation failed: {error}")))?
-            .into_inner();
+        let (rpc, registered) =
+            rpc::Coordinator::connect(endpoint, &worker_id, events.clone()).await?;
         if registered.protocol_version != PROTOCOL_VERSION {
             return Err(Error::invalid(format!(
                 "coordinator negotiated unsupported protocol version {}",
@@ -167,6 +177,7 @@ fn worker_main(
         let worker_config = Arc::new(WorkerConfig {
             run_id: registered.crawl_run_id,
             timeout: Duration::from_millis(registered.request_timeout_ms),
+            lease_for: Duration::from_millis(registered.lease_for_ms),
             renew_after: Duration::from_millis(registered.renew_after_ms),
             max_body_bytes: registered.max_body_bytes as usize,
             max_extraction_bytes: registered.max_extraction_bytes as usize,
@@ -297,15 +308,7 @@ fn parse_seconds(name: &str, value: &str) -> Result<Duration, Error> {
 /// Returns once a stop is requested.
 async fn heartbeat_loop(ctx: WorkerContext, mut shutdown: watch::Receiver<bool>) {
     while !*shutdown.borrow() {
-        let beat = tokio::time::timeout(
-            HEARTBEAT_TIMEOUT,
-            ctx.rpc.clone().heartbeat(proto::WorkerRequest {
-                protocol_version: PROTOCOL_VERSION,
-                worker_id: ctx.worker_id.clone(),
-            }),
-        )
-        .await;
-        set_ready(matches!(beat, Ok(Ok(_))));
+        set_ready(ctx.rpc.heartbeat().await.is_ok());
         tokio::select! {
             _ = tokio::time::sleep(HEARTBEAT_EVERY) => {}
             _ = shutdown.changed() => {}
@@ -339,20 +342,25 @@ async fn drain_expired(shutdown: &mut watch::Receiver<bool>, drain: Duration) {
 /// waiting for the lease to expire. The attempt it used still counts. Best effort: if this fails,
 /// lease expiry fences the task anyway.
 async fn release_lease(ctx: &WorkerContext, lease: &proto::Lease) {
+    let request = proto::FailTaskRequest {
+        protocol_version: PROTOCOL_VERSION,
+        lease: Some(lease.clone()),
+        error_code: "worker_shutdown".into(),
+        error_message: "worker stopped before the task finished".into(),
+        // The coordinator rejects 0; 1 ms makes the task claimable at once.
+        retry_delay_ms: 1,
+    };
+    // One attempt: the drain window is over.
     let released = ctx
         .rpc
-        .clone()
-        .fail_task(proto::FailTaskRequest {
-            protocol_version: PROTOCOL_VERSION,
-            lease: Some(lease.clone()),
-            error_code: "worker_shutdown".into(),
-            error_message: "worker stopped before the task finished".into(),
-            // The coordinator rejects 0; 1 ms makes the task claimable at once.
-            retry_delay_ms: 1,
-        })
+        .call(
+            Call::new("fail_task").until(Instant::now()),
+            request,
+            |mut client, request| async move { client.fail_task(request).await },
+        )
         .await;
     let (outcome, detail) = match released {
-        Ok(response) => ("success", response.into_inner().status),
+        Ok(response) => ("success", response.status),
         Err(status) => ("failure", status.message().to_owned()),
     };
     emit_shared(
@@ -369,17 +377,21 @@ async fn worker_loop(
     max_tasks: Option<usize>,
 ) -> Result<usize, Error> {
     let mut completed = 0_usize;
-    'work: loop {
+    loop {
         if *shutdown.borrow() || max_tasks.is_some_and(|limit| completed >= limit) {
             break;
         }
         let rpc_measurement = super::metrics::RpcScope::new("claim_one");
-        let mut rpc = ctx.rpc.clone();
+        let request = proto::ClaimOneRequest {
+            protocol_version: PROTOCOL_VERSION,
+            worker_id: ctx.worker_id.clone(),
+        };
         let response = tokio::select! {
-            response = rpc.claim_one(proto::ClaimOneRequest {
-                protocol_version: PROTOCOL_VERSION,
-                worker_id: ctx.worker_id.clone(),
-            }) => response.map_err(|error| Error::storage(format!("claim task: {error}")))?.into_inner(),
+            response = ctx.rpc.call(
+                Call::new("claim_one").held().retry_busy(),
+                request,
+                |mut client, request| async move { client.claim_one(request).await },
+            ) => response.map_err(|error| Error::storage(format!("claim task: {error}")))?,
             _ = shutdown.changed() => break,
         };
         drop(rpc_measurement);
@@ -400,149 +412,161 @@ async fn worker_loop(
             "success",
             serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "source_id": lease.source_id, "url": safe_event_url(&lease.normalized_url), "lease_epoch": lease.lease_epoch}),
         );
-        let report = tokio::select! {
-            report = run_with_lease_renewal(&ctx, lease.clone()) => report,
+        tokio::select! {
+            finished = work_on_task(&ctx, HeldLease::new(lease.clone())) => finished?,
             // Dropping the task future aborts its HTTP work (see run_with_lease_renewal).
             _ = drain_expired(&mut shutdown, ctx.drain) => {
                 release_lease(&ctx, &lease).await;
-                break 'work;
-            }
-        };
-        let stall = ctx.stall_once.lock().expect("stall lock").take();
-        if let Some(stall) = stall {
-            emit_shared(
-                &ctx.events,
-                "worker.fault_stall",
-                "success",
-                serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "lease_epoch": lease.lease_epoch, "stall_secs": stall.as_secs()}),
-            );
-            tokio::select! {
-                _ = tokio::time::sleep(stall) => {}
-                _ = shutdown.changed() => break,
+                break;
             }
         }
-        match report {
-            Ok(report) => {
-                let mut lease = lease;
-                let mut completion = proto::CompleteTaskRequest {
-                    protocol_version: PROTOCOL_VERSION,
-                    lease: Some(lease.clone()),
-                    capture: report.capture,
-                    discovered_urls: report.discovered_urls,
-                    rejection_reason: report.rejection_reason,
-                };
-                let mut retry_delay = Duration::from_millis(25);
-                let mut renew_at = tokio::time::Instant::now() + ctx.config.renew_after;
-                let response = loop {
-                    let rpc_measurement = super::metrics::RpcScope::new("complete_task");
-                    let result = ctx.rpc.clone().complete_task(completion.clone()).await;
-                    drop(rpc_measurement);
-                    match result {
-                        Ok(response) => break response.into_inner(),
-                        Err(status) if status.code() == tonic::Code::ResourceExhausted => {
-                            if tokio::time::Instant::now() >= renew_at {
-                                let renewed = ctx.rpc.clone().renew_lease(proto::LeaseRequest {
-                                    protocol_version: PROTOCOL_VERSION,
-                                    lease: Some(lease.clone()),
-                                }).await.map_err(|error| Error::storage(format!("renew task lease while waiting for result capacity: {error}")))?.into_inner();
-                                if !renewed.renewed {
-                                    emit_shared(
-                                        &ctx.events,
-                                        "worker.task_stale",
-                                        "failure",
-                                        serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "lease_epoch": lease.lease_epoch}),
-                                    );
-                                    completed += 1;
-                                    continue 'work;
-                                }
-                                lease.lease_deadline_unix_ms = renewed.lease_deadline_unix_ms;
-                                completion.lease = Some(lease.clone());
-                                renew_at = tokio::time::Instant::now() + ctx.config.renew_after;
-                            }
-                            tokio::select! {
-                                _ = tokio::time::sleep(retry_delay) => {},
-                                _ = shutdown.changed() => break 'work,
-                            }
-                            retry_delay = (retry_delay * 2).min(Duration::from_millis(500));
-                        }
-                        Err(status) => {
-                            return Err(Error::storage(format!(
-                                "report task completion: {status}"
-                            )));
-                        }
-                    }
-                };
-                if response.protocol_version != PROTOCOL_VERSION {
-                    return Err(Error::invalid("coordinator protocol changed during run"));
-                }
-                if !response.completed {
-                    emit_shared(
-                        &ctx.events,
-                        "worker.task_stale",
-                        "failure",
-                        serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "lease_epoch": lease.lease_epoch}),
-                    );
-                    completed += 1;
-                    continue;
-                }
-                completed += 1;
-                emit_shared(
-                    &ctx.events,
-                    "worker.task_completed",
-                    "success",
-                    serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "capture_received": response.capture_received, "accepted_discovered_count": response.accepted_discovered_count, "rejected_discovered_count": response.rejected_discovered_count, "target_reached": response.target_reached}),
-                );
-            }
-            Err(error) => {
-                let response = ctx
-                    .rpc
-                    .clone()
-                    .fail_task(proto::FailTaskRequest {
-                        protocol_version: PROTOCOL_VERSION,
-                        lease: Some(lease.clone()),
-                        error_code: error.code.clone(),
-                        error_message: error.message.chars().take(2048).collect(),
-                        retry_delay_ms: retry_delay_ms(1, &ctx.config),
-                    })
-                    .await;
-                let response = match response {
-                    Ok(response) => response.into_inner(),
-                    Err(status) if status.code() == tonic::Code::FailedPrecondition => {
-                        emit_shared(
-                            &ctx.events,
-                            "worker.task_stale",
-                            "failure",
-                            serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "lease_epoch": lease.lease_epoch}),
-                        );
-                        completed += 1;
-                        continue;
-                    }
-                    Err(status) => {
-                        return Err(Error::storage(format!("report task failure: {status}")));
-                    }
-                };
-                if response.protocol_version != PROTOCOL_VERSION {
-                    return Err(Error::invalid("coordinator protocol changed during run"));
-                }
-                emit_shared(
-                    &ctx.events,
-                    "worker.task_failed",
-                    "failure",
-                    serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "code": error.code, "status": response.status}),
-                );
-                completed += 1;
-            }
-        }
+        completed += 1;
     }
     Ok(completed)
 }
 
+/// Crawl one task and report how it ended. An error stops the worker.
+async fn work_on_task(ctx: &WorkerContext, mut held: HeldLease) -> Result<(), Error> {
+    let report = run_with_lease_renewal(ctx, &mut held).await;
+    let stall = ctx.stall_once.lock().expect("stall lock").take();
+    if let Some(stall) = stall {
+        emit_shared(
+            &ctx.events,
+            "worker.fault_stall",
+            "success",
+            serde_json::json!({"worker_id": ctx.worker_id, "task_id": held.lease.task_id, "lease_epoch": held.lease.lease_epoch, "stall_secs": stall.as_secs()}),
+        );
+        tokio::time::sleep(stall).await;
+    }
+    match report {
+        Ok(report) => report_result(ctx, held, report).await,
+        Err(error) => report_failure(ctx, held, error).await,
+    }
+}
+
+fn emit_stale(ctx: &WorkerContext, lease: &proto::Lease) {
+    emit_shared(
+        &ctx.events,
+        "worker.task_stale",
+        "failure",
+        serde_json::json!({"worker_id": ctx.worker_id, "task_id": lease.task_id, "lease_epoch": lease.lease_epoch}),
+    );
+}
+
+/// Deliver a finished result, keeping it and its lease through outages until the lease is over.
+async fn report_result(
+    ctx: &WorkerContext,
+    mut held: HeldLease,
+    report: TaskReport,
+) -> Result<(), Error> {
+    let mut completion = proto::CompleteTaskRequest {
+        protocol_version: PROTOCOL_VERSION,
+        lease: Some(held.lease.clone()),
+        capture: report.capture,
+        discovered_urls: report.discovered_urls,
+        rejection_reason: report.rejection_reason,
+    };
+    let response = loop {
+        let renew_at = Instant::now() + ctx.config.renew_after;
+        let rpc_measurement = super::metrics::RpcScope::new("complete_task");
+        let result = ctx
+            .rpc
+            .call(
+                Call::new("complete_task")
+                    .retry_busy()
+                    .until(renew_at.min(held.ends(&ctx.config))),
+                completion.clone(),
+                |mut client, request| async move { client.complete_task(request).await },
+            )
+            .await;
+        drop(rpc_measurement);
+        match result {
+            Ok(response) => break response,
+            Err(status) if status.code() == tonic::Code::FailedPrecondition => {
+                emit_stale(ctx, &held.lease);
+                return Ok(());
+            }
+            Err(status)
+                if rpc::is_transient(&status)
+                    || status.code() == tonic::Code::ResourceExhausted =>
+            {
+                if Instant::now() >= held.ends(&ctx.config) {
+                    emit_stale(ctx, &held.lease);
+                    return Ok(());
+                }
+                // A rejection decides nothing: a completion whose reply was lost also ends the
+                // lease, and only repeating it tells the two apart.
+                let _ = renew(ctx, &mut held).await;
+                completion.lease = Some(held.lease.clone());
+            }
+            Err(status) => {
+                return Err(Error::storage(format!("report task completion: {status}")));
+            }
+        }
+    };
+    if response.protocol_version != PROTOCOL_VERSION {
+        return Err(Error::invalid("coordinator protocol changed during run"));
+    }
+    if !response.completed {
+        emit_stale(ctx, &held.lease);
+        return Ok(());
+    }
+    emit_shared(
+        &ctx.events,
+        "worker.task_completed",
+        "success",
+        serde_json::json!({"worker_id": ctx.worker_id, "task_id": held.lease.task_id, "capture_received": response.capture_received, "accepted_discovered_count": response.accepted_discovered_count, "rejected_discovered_count": response.rejected_discovered_count, "target_reached": response.target_reached}),
+    );
+    Ok(())
+}
+
+async fn report_failure(ctx: &WorkerContext, held: HeldLease, error: Error) -> Result<(), Error> {
+    let request = proto::FailTaskRequest {
+        protocol_version: PROTOCOL_VERSION,
+        lease: Some(held.lease.clone()),
+        error_code: error.code.clone(),
+        error_message: error.message.chars().take(2048).collect(),
+        retry_delay_ms: retry_delay_ms(1, &ctx.config),
+    };
+    let result = ctx
+        .rpc
+        .call(
+            Call::new("fail_task").until(held.ends(&ctx.config)),
+            request,
+            |mut client, request| async move { client.fail_task(request).await },
+        )
+        .await;
+    let response = match result {
+        Ok(response) => response,
+        // Without the lease there is nothing left to report.
+        Err(status)
+            if status.code() == tonic::Code::FailedPrecondition || rpc::is_transient(&status) =>
+        {
+            emit_stale(ctx, &held.lease);
+            return Ok(());
+        }
+        Err(status) => {
+            return Err(Error::storage(format!("report task failure: {status}")));
+        }
+    };
+    if response.protocol_version != PROTOCOL_VERSION {
+        return Err(Error::invalid("coordinator protocol changed during run"));
+    }
+    emit_shared(
+        &ctx.events,
+        "worker.task_failed",
+        "failure",
+        serde_json::json!({"worker_id": ctx.worker_id, "task_id": held.lease.task_id, "code": error.code, "status": response.status}),
+    );
+    Ok(())
+}
+
 async fn run_with_lease_renewal(
     ctx: &WorkerContext,
-    lease: proto::Lease,
+    held: &mut HeldLease,
 ) -> Result<TaskReport, Error> {
     let task_ctx = ctx.clone();
-    let task_lease = lease.clone();
+    let task_lease = held.lease.clone();
     let mut task = tokio::spawn(async move { process_task(&task_ctx, &task_lease).await });
     // A dropped/rejected lease must stop its HTTP task rather than detach it.
     struct AbortOnDrop(tokio::task::AbortHandle);
@@ -552,29 +576,50 @@ async fn run_with_lease_renewal(
         }
     }
     let _abort = AbortOnDrop(task.abort_handle());
-    let mut renew = tokio::time::interval(ctx.config.renew_after);
-    renew.tick().await;
+    tokio::select! {
+        result = &mut task => match result {
+            Ok(result) => result,
+            Err(error) => Err(Error::storage(format!("crawl task worker failed: {error}"))),
+        },
+        lost = renew_until_lost(ctx, held) => Err(lost),
+    }
+}
+
+/// Keep the lease alive; returns why it no longer is.
+async fn renew_until_lost(ctx: &WorkerContext, held: &mut HeldLease) -> Error {
     loop {
-        tokio::select! {
-            result = &mut task => {
-                return match result {
-                    Ok(result) => result,
-                    Err(error) => Err(Error::storage(format!("crawl task worker failed: {error}"))),
-                };
-            }
-            _ = renew.tick() => {
-                let rpc_measurement = super::metrics::RpcScope::new("renew_lease");
-                let response = ctx.rpc.clone().renew_lease(proto::LeaseRequest {
-                    protocol_version: PROTOCOL_VERSION,
-                    lease: Some(lease.clone()),
-                }).await.map_err(|error| Error::storage(format!("renew task lease: {error}")))?.into_inner();
-                drop(rpc_measurement);
-                if response.protocol_version != PROTOCOL_VERSION || !response.renewed {
-                    return Err(Error::safety("task lease renewal was rejected"));
-                }
-            }
+        tokio::time::sleep_until(held.renewed_at + ctx.config.renew_after).await;
+        match renew(ctx, held).await {
+            Ok(true) => {}
+            Ok(false) => return Error::safety("task lease renewal was rejected"),
+            Err(status) => return Error::storage(format!("renew task lease: {status}")),
         }
     }
+}
+
+/// Renew the lease, trying until it is over. `false`: the coordinator rejected the renewal.
+async fn renew(ctx: &WorkerContext, held: &mut HeldLease) -> Result<bool, tonic::Status> {
+    let _measurement = super::metrics::RpcScope::new("renew_lease");
+    let asked_at = Instant::now();
+    let response = ctx
+        .rpc
+        .call(
+            Call::new("renew_lease")
+                .retry_busy()
+                .until(held.ends(&ctx.config)),
+            proto::LeaseRequest {
+                protocol_version: PROTOCOL_VERSION,
+                lease: Some(held.lease.clone()),
+            },
+            |mut client, request| async move { client.renew_lease(request).await },
+        )
+        .await?;
+    if response.protocol_version != PROTOCOL_VERSION || !response.renewed {
+        return Ok(false);
+    }
+    held.renewed_at = asked_at;
+    held.lease.lease_deadline_unix_ms = response.lease_deadline_unix_ms;
+    Ok(true)
 }
 
 async fn process_task(ctx: &WorkerContext, lease: &proto::Lease) -> Result<TaskReport, Error> {
@@ -838,19 +883,23 @@ async fn request(
         let request_id = new_run_id();
         let permit_id = {
             let rpc_measurement = super::metrics::RpcScope::new("acquire_request_permit");
-            let response = ctx
-                .rpc
-                .clone()
-                .acquire_request_permit(proto::AcquireRequestPermitRequest {
-                    protocol_version: PROTOCOL_VERSION,
-                    lease: Some(lease.clone()),
-                    request_id: request_id.clone(),
-                    url: value.to_owned(),
-                    request_kind: request_kind.to_owned(),
-                })
-                .await
-                .map_err(|error| Error::storage(format!("acquire request permit: {error}")))?
-                .into_inner();
+            let response =
+                ctx.rpc
+                    .call(
+                        Call::new("acquire_request_permit").held(),
+                        proto::AcquireRequestPermitRequest {
+                            protocol_version: PROTOCOL_VERSION,
+                            lease: Some(lease.clone()),
+                            request_id: request_id.clone(),
+                            url: value.to_owned(),
+                            request_kind: request_kind.to_owned(),
+                        },
+                        |mut client, request| async move {
+                            client.acquire_request_permit(request).await
+                        },
+                    )
+                    .await
+                    .map_err(|error| Error::storage(format!("acquire request permit: {error}")))?;
             drop(rpc_measurement);
             if response.protocol_version != PROTOCOL_VERSION {
                 return Err(Error::invalid(
@@ -1025,18 +1074,20 @@ async fn report_permit(
 ) -> Result<(), Error> {
     let response = ctx
         .rpc
-        .clone()
-        .release_request_permit(proto::ReleaseRequestPermitRequest {
-            protocol_version: PROTOCOL_VERSION,
-            crawl_run_id: ctx.config.run_id.clone(),
-            worker_id: ctx.worker_id.clone(),
-            permit_id,
-            outcome: outcome.to_owned(),
-            retry_after_ms: retry_after_ms.unwrap_or(0),
-        })
+        .call(
+            Call::new("release_request_permit"),
+            proto::ReleaseRequestPermitRequest {
+                protocol_version: PROTOCOL_VERSION,
+                crawl_run_id: ctx.config.run_id.clone(),
+                worker_id: ctx.worker_id.clone(),
+                permit_id,
+                outcome: outcome.to_owned(),
+                retry_after_ms: retry_after_ms.unwrap_or(0),
+            },
+            |mut client, request| async move { client.release_request_permit(request).await },
+        )
         .await
-        .map_err(|error| Error::storage(format!("release request permit: {error}")))?
-        .into_inner();
+        .map_err(|error| Error::storage(format!("release request permit: {error}")))?;
     if response.protocol_version != PROTOCOL_VERSION || !response.success {
         return Err(Error::safety(
             "request permit expired or release was rejected",
@@ -1055,16 +1106,18 @@ async fn ensure_robots(
     loop {
         let response = ctx
             .rpc
-            .clone()
-            .robots_decision(proto::RobotsDecisionRequest {
-                protocol_version: PROTOCOL_VERSION,
-                lease: Some(lease.clone()),
-                origin: origin.clone(),
-                path: parsed.path().to_owned(),
-            })
+            .call(
+                Call::new("robots_decision"),
+                proto::RobotsDecisionRequest {
+                    protocol_version: PROTOCOL_VERSION,
+                    lease: Some(lease.clone()),
+                    origin: origin.clone(),
+                    path: parsed.path().to_owned(),
+                },
+                |mut client, request| async move { client.robots_decision(request).await },
+            )
             .await
-            .map_err(|error| Error::storage(format!("read shared robots decision: {error}")))?
-            .into_inner();
+            .map_err(|error| Error::storage(format!("read shared robots decision: {error}")))?;
         if response.protocol_version != PROTOCOL_VERSION {
             return Err(Error::invalid(
                 "coordinator protocol changed during robots check",
@@ -1128,33 +1181,44 @@ async fn ensure_robots(
                     break;
                 }
                 if let Some((policy, body_sha256)) = result {
-                    let mut client = ctx.rpc.clone();
-                    let committed = client
-                        .commit_robots_refresh(proto::CommitRobotsRefreshRequest {
-                            protocol_version: PROTOCOL_VERSION,
-                            lease: Some(lease.clone()),
-                            origin: origin.clone(),
-                            refresh_epoch: epoch,
-                            policy: Some(policy_to_proto(&policy)),
-                            body_sha256,
-                        })
+                    let committed = ctx
+                        .rpc
+                        .call(
+                            Call::new("commit_robots_refresh"),
+                            proto::CommitRobotsRefreshRequest {
+                                protocol_version: PROTOCOL_VERSION,
+                                lease: Some(lease.clone()),
+                                origin: origin.clone(),
+                                refresh_epoch: epoch,
+                                policy: Some(policy_to_proto(&policy)),
+                                body_sha256,
+                            },
+                            |mut client, request| async move {
+                                client.commit_robots_refresh(request).await
+                            },
+                        )
                         .await
                         .map_err(|error| {
                             Error::storage(format!("commit shared robots policy: {error}"))
-                        })?
-                        .into_inner();
+                        })?;
                     if !committed.success {
                         return Err(Error::safety("robots refresh lease expired"));
                     }
                 } else {
-                    let mut client = ctx.rpc.clone();
-                    let _ = client
-                        .fail_robots_refresh(proto::FailRobotsRefreshRequest {
-                            protocol_version: PROTOCOL_VERSION,
-                            lease: Some(lease.clone()),
-                            origin: origin.clone(),
-                            refresh_epoch: epoch,
-                        })
+                    let _ = ctx
+                        .rpc
+                        .call(
+                            Call::new("fail_robots_refresh"),
+                            proto::FailRobotsRefreshRequest {
+                                protocol_version: PROTOCOL_VERSION,
+                                lease: Some(lease.clone()),
+                                origin: origin.clone(),
+                                refresh_epoch: epoch,
+                            },
+                            |mut client, request| async move {
+                                client.fail_robots_refresh(request).await
+                            },
+                        )
                         .await;
                     return Ok(RobotsResult {
                         allowed: false,

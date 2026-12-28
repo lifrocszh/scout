@@ -42,7 +42,9 @@ the coordinator also keeps the run's events in `/data/logs/<run-id>.jsonl`. Even
 | `crawl.completed` | coordinator | the run finished |
 | `coordinator.database_unavailable`, `coordinator.database_recovered` | coordinator | scheduling stopped on a transient Postgres error (`error` has the SQLSTATE) and later resumed |
 | `coordinator.failed` | coordinator | a fatal error: the run is marked `failed` |
-| `scout crawl failed: storage_failed: ... transport error` | worker (plain text) | the worker lost the coordinator and exited non-zero; it restarts |
+| `worker.rpc_retried` | worker | a call failed or got no answer (`operation`, `error`) and is being repeated |
+| `worker.registered_again` | worker | the coordinator restarted; the worker rejoined under its old ID and keeps its lease |
+| `scout crawl failed: storage_failed: ...` | worker (plain text) | the coordinator stayed unreachable for 30 s or failed; the worker exited non-zero and restarts |
 
 **Frontier.** The truth is in Postgres. From the Compose host:
 
@@ -109,11 +111,11 @@ When it wakes up it reports a result for a lease that has already expired or mov
 The coordinator process dies mid-crawl.
 
 - **Symptoms.** *Scrape targets up* loses the coordinator; every panel fed by it has a gap, and
-  its counters restart from zero. Workers log `scout crawl failed: storage_failed: ...
-  transport error` and exit non-zero as their next call fails; Compose restarts them and they wait
-  for the coordinator's port. The restarted coordinator logs `coordinator.resumed`. *Lease
-  expirations* then counts the leases the old workers held, and a few `worker.task_stale` appear
-  from workers whose call reached the new coordinator with a lease it does not recognise.
+  its counters restart from zero. Workers log `worker.rpc_retried` and keep their task and any
+  finished result. The restarted coordinator logs `coordinator.resumed`, workers log
+  `worker.registered_again` and deliver what they hold. A lease that ran out meanwhile counts in
+  *Lease expirations*, and its worker logs `worker.task_stale`. After 30 s without a coordinator
+  workers exit non-zero; Compose restarts them and they wait for its port.
 - **Diagnosis.** `docker compose ps -a` shows the coordinator's restart; `SELECT status FROM
   scout_crawl_runs` stays `active`. If the coordinator does not come back, its log says why (a
   failed spool replay marks the run `failed`).
@@ -130,10 +132,11 @@ saturated host).
 
 - **Symptoms.** Every coordinator RPC that needs the database waits; *Task claims and
   completions / sec* drops to zero; the frontier gauges stop changing (their sampler waits too).
-  Nothing fails while it lasts: there are no database timeouts, so nothing logs an error. When
-  Postgres answers again, the leases whose deadline passed meanwhile are dead: *Lease
-  expirations* and *Stale results fenced* jump (`renew_lease`, `complete_task`), and workers log
-  `worker.task_stale`.
+  The coordinator logs no error: it has no database timeouts. Workers log `worker.rpc_retried` with
+  `no answer from the coordinator` as their calls pass their deadline (5 s, or a third of the lease
+  if that is longer), drop a task once its lease is over (`worker.task_stale`) and wait for the next
+  one; they do not exit. When Postgres answers again, the leases whose deadline passed meanwhile are
+  dead: *Lease expirations* and *Stale results fenced* can jump (`renew_lease`, `complete_task`).
 - **Diagnosis.** `docker compose ps` shows Postgres `Paused` or unhealthy;
   `docker compose exec postgres pg_isready` hangs.
 - **Action.** Fix Postgres; the crawl continues on its own. Lease deadlines use Postgres's clock,
@@ -149,7 +152,7 @@ clients), or rolls a transaction back because of a deadlock or serialization con
 
 - **Symptoms.** The coordinator logs `coordinator.database_unavailable`, retries every 0.1 to 2 s
   and logs `coordinator.database_recovered` when Postgres answers again. Worker calls that needed
-  the database in between fail with `Unavailable`.
+  the database in between fail with `Unavailable`, and the workers repeat them.
 - **Diagnosis.** The event's `error`; `SELECT status FROM scout_crawl_runs` stays `active`.
 - **Action.** Fix Postgres. The coordinator reopens its connections and the crawl continues. Any
   other database error (a constraint, a permission, a schema mismatch) is fatal: the coordinator
@@ -176,14 +179,14 @@ Added latency on every worker-coordinator call.
 
 Workers cannot reach the coordinator at all.
 
-- **Symptoms.** Workers log `transport error` and exit non-zero; Compose restarts them and they
-  wait for the coordinator's port. Claims and completions stop. After the partition heals the
-  workers register again (new worker IDs) and *Lease expirations* counts the leases they held
-  before.
-- **Diagnosis.** Workers restarting with `transport error` while the coordinator is up and logging
+- **Symptoms.** Workers log `worker.rpc_retried` and repeat their calls with growing delays (up to
+  1 s). Claims and completions stop. After the partition heals they carry on; a lease that ran out
+  meanwhile counts in *Lease expirations* and its worker logs `worker.task_stale`. Workers cut off
+  for more than 30 s exit non-zero and restart with new worker IDs.
+- **Diagnosis.** `worker.rpc_retried` on every worker while the coordinator is up and logging
   nothing new.
 - **Action.** Fix the network. Recovery is automatic once workers can connect.
-- **Suite asserts.** Toxiproxy cuts the link for 10 s: workers restarted, the crawl completed with
+- **Suite asserts.** Toxiproxy cuts the link for 10 s: no worker restarted, the crawl completed with
   every page captured once and the snapshot equal to the baseline; the recovery time is from the
   heal to the next accepted page.
 
@@ -266,7 +269,7 @@ completes with fewer workers, only slower.
   times, then left down (see [When recovery does not happen](#when-recovery-does-not-happen)).
   Kubernetes: `kubectl -n scout get pods -l app.kubernetes.io/component=worker` (Pending: no room on
   the nodes; CrashLoopBackOff or OOMKilled: `kubectl logs` and `describe pod`). A worker that exits
-  with `transport error` lost the coordinator ([Coordinator crash](#coordinator-crash)).
+  after `worker.rpc_retried` lost the coordinator for 30 s ([Coordinator crash](#coordinator-crash)).
 - **Do.** Fix why they are down. If the smaller number is intended (a different `--scale`, `worker.replicas`,
   or the autoscaler's `minReplicas`), change the `3` in `alerts.yml`.
 

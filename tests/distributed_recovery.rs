@@ -967,13 +967,6 @@ fn transient_postgres_errors_do_not_fail_the_run() {
     run.database_url
         .push_str(&format!(" application_name={application_name}"));
     let mut coordinator = run.coordinator("transient");
-    // Every worker restart below costs its task an attempt.
-    run.database
-        .execute(
-            "UPDATE scout_crawl_tasks SET max_task_attempts = 100 WHERE crawl_run_id=$1",
-            &[&run.id],
-        )
-        .unwrap();
     let faults = [
         (
             "scout_crawl_tasks",
@@ -998,21 +991,17 @@ fn transient_postgres_errors_do_not_fail_the_run() {
         fail_once(&mut run, table, event, condition, sqlstate);
     }
 
-    // Compose restarts a worker that exits because of a failed RPC.
-    let mut worker = run.worker("restarted-worker", None);
-    let mut keep_running = |run: &Run| {
+    let mut workers = [run.worker("steady-worker", None)];
+    let mut check_running = |run: &Run| {
         assert!(
             coordinator.0.try_wait().unwrap().is_none(),
             "coordinator exited: {}",
             fs::read_to_string(run.dir.join("transient.stderr")).unwrap()
         );
-        if worker.0.try_wait().unwrap().is_some() {
-            worker = run.worker("restarted-worker", None);
-        }
     };
     wait(
         || {
-            keep_running(&run);
+            check_running(&run);
             run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL") >= 2
         },
         "captures accepted before the connections are cut",
@@ -1029,7 +1018,7 @@ fn transient_postgres_errors_do_not_fail_the_run() {
     assert!(cut >= 8, "cut {cut} coordinator connections");
     wait(
         || {
-            keep_running(&run);
+            check_running(&run);
             let events = run.events();
             let last = events.iter().rfind(|event| {
                 event["event"]
@@ -1043,6 +1032,7 @@ fn transient_postgres_errors_do_not_fail_the_run() {
         },
         "crawl completed after transient errors",
     );
+    run.finish_workers(&mut workers);
 
     for (table, ..) in faults {
         assert!(drop_fault(&mut run, table) > 1, "{table} was not retried");
@@ -1078,6 +1068,53 @@ fn transient_postgres_errors_do_not_fail_the_run() {
     assert_eq!(
         count("coordinator.database_unavailable"),
         count("coordinator.database_recovered")
+    );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn worker_keeps_its_finished_capture_through_a_coordinator_restart() {
+    let fixture = Fixture::with_sitemaps("none");
+    let paths: &[&str] = &["/one", "/slow", "/three"];
+    let mut run = Run::new(&fixture, &[("docs", paths)], 20, 0, 50, 20);
+    // The lease (twice the request timeout) has to outlast the outage.
+    let config = run.dir.join("sources.toml");
+    let sources = fs::read_to_string(&config).unwrap().replace(
+        "\nrequest_timeout_seconds = 1\n",
+        "\nrequest_timeout_seconds = 10\n",
+    );
+    fs::write(&config, sources).unwrap();
+    let coordinator = run.coordinator("before");
+    let mut workers = [run.worker("steady-worker", None)];
+    fixture.wait_path("/slow");
+    drop(coordinator);
+    // The page takes 0.8 s, so its capture is finished while nobody can accept it.
+    thread::sleep(Duration::from_millis(1500));
+    assert!(
+        workers[0].0.try_wait().unwrap().is_none(),
+        "worker exited: {}",
+        fs::read_to_string(run.dir.join("steady-worker.stderr")).unwrap()
+    );
+    let _coordinator = run.coordinator("after");
+    run.finish_workers(&mut workers);
+
+    assert_eq!(fixture.metrics.lock().unwrap().counts["/slow"], 1);
+    assert_eq!(
+        run.count("scout_crawl_tasks", "status='succeeded' AND lease_epoch=1"),
+        paths.len() as i64
+    );
+    assert_eq!(
+        run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL"),
+        paths.len() as i64
+    );
+    let events = run.events();
+    let count = |name: &str| events.iter().filter(|event| event["event"] == name).count();
+    assert_eq!(count("worker.registered_again"), 1);
+    assert_eq!(count("worker.task_completed"), paths.len());
+    assert_eq!(count("worker.task_stale"), 0);
+    run.evidence(
+        "worker_rides_out_restart",
+        serde_json::json!({"run_id": run.id, "captures": paths.len(), "slow_page_fetches": 1}),
     );
 }
 

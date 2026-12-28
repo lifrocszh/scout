@@ -321,6 +321,8 @@ scenario_network_partition() {
   wait_until 120 "progress after the partition healed" at_least_succeeded $((before + 1))
   recovery=$(since "$healed_at")
   log "first new page accepted ${recovery}s after the partition healed"
+  # Checked here: a worker that asks for more work just as the crawl ends may still restart.
+  [ "$(restarts worker)" = 0 ] || fail "a worker restarted instead of riding out the partition"
   checks=$(jq -nc --argjson before "$before" --argjson secs "$partition_secs" '{pages_at_heal: $before, partition_secs: $secs}')
 }
 
@@ -431,9 +433,6 @@ run_scenario() {
       [ "$coordinator_restarts" -ge 1 ] || fail "the coordinator was not restarted"
       dc logs --no-color coordinator | grep '"event":"coordinator.resumed"' >/dev/null ||
         fail "the restarted coordinator did not resume the run"
-      ;;
-    network-partition)
-      [ "$worker_restarts" -ge 1 ] || fail "no worker restarted after losing the coordinator"
       ;;
   esac
 
