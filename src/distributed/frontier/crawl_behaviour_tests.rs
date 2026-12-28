@@ -325,3 +325,85 @@ fn postgres_throttled_origin_backs_off_and_recovers_while_others_keep_going() {
         3
     );
 }
+
+/// Task rows read by the scans of an `EXPLAIN ANALYZE` text plan, kept or filtered out.
+fn task_rows_read(plan: &[String]) -> f64 {
+    let number_after = |line: &str, label: &str| -> Option<f64> {
+        let rest = &line[line.rfind(label)? + label.len()..];
+        rest.split([' ', ')']).next()?.parse().ok()
+    };
+    let mut rows = 0.0;
+    let mut in_task_scan = false;
+    for line in plan {
+        if line.contains("(cost=") {
+            in_task_scan = line.contains("Scan") && line.contains(" on scout_crawl_tasks");
+            if in_task_scan {
+                rows += number_after(line, " rows=").unwrap_or(0.0)
+                    * number_after(line, "loops=").unwrap_or(0.0);
+            }
+        } else if in_task_scan {
+            rows += number_after(line, "Rows Removed by Filter: ").unwrap_or(0.0);
+        }
+    }
+    rows
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+fn postgres_claim_reads_a_few_rows_of_a_large_frontier_in_rotation_order() {
+    let (run, mut store) = TestRun::new("claim-plan");
+    store
+        .ensure_run(&run.run_id, &sha256_hex(run.run_id.as_bytes()))
+        .unwrap();
+    let keys = [
+        "https://a.example",
+        "https://b.example",
+        "https://c.example",
+    ];
+    for (index, key) in keys.iter().enumerate() {
+        // The lowest task IDs of each key are not claimable yet.
+        store
+            .client
+            .execute(
+                "INSERT INTO scout_crawl_tasks(crawl_run_id, source_id, origin, schedule_key,
+                     normalized_url, max_task_attempts, idempotency_key, retry_at)
+                 SELECT $1, 'docs', $2, $2, $2 || '/' || page, 2,
+                        encode(sha256(($1 || $2 || page)::BYTEA), 'hex'),
+                        clock_timestamp() + CASE WHEN page <= 3 THEN interval '1 hour'
+                                                 ELSE interval '-1 hour' END
+                 FROM generate_series(1, $3::INTEGER) AS page",
+                &[&run.run_id, key, &(7_000 - index as i32)],
+            )
+            .unwrap();
+    }
+
+    // Two keys lie ahead of the cursor, then it wraps around past the last one.
+    for (step, expected) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
+        let lease_ms = 60_000_i64;
+        let excluded: &[String] = &[];
+        let mut tx = store.client.transaction().unwrap();
+        let plan = tx
+            .query(
+                &format!("EXPLAIN (ANALYZE, TIMING OFF) {CLAIM_ONE_TASK}"),
+                &[&run.run_id, &"planner", &lease_ms, &excluded],
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        tx.rollback().unwrap();
+        let text = plan.join("\n");
+        assert!(!text.contains("Sort"), "claim {step} sorts:\n{text}");
+        let rows = task_rows_read(&plan);
+        assert!(
+            (1.0..50.0).contains(&rows),
+            "claim {step} read {rows} task rows:\n{text}"
+        );
+
+        let task = store.claim_one(&run.run_id, "w", lease()).unwrap().unwrap();
+        assert_eq!(
+            task.normalized_url,
+            format!("{}/{}", keys[expected], 4 + step / keys.len())
+        );
+    }
+}
