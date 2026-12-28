@@ -73,6 +73,7 @@ pub(crate) fn parse_robots(body: &[u8]) -> RobotsPolicy {
     let mut groups = Vec::new();
     let mut current = RobotsGroup::default();
     let mut sitemaps = BTreeSet::new();
+    let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
     for raw_line in String::from_utf8_lossy(body).lines() {
         let line = raw_line.split('#').next().unwrap_or("").trim();
         if line.is_empty() {
@@ -159,4 +160,17 @@ pub(crate) fn is_sitemap_index(xml: &str) -> bool {
 
 pub(crate) fn page_id(url: &str) -> String {
     sha256_hex(format!("scout.page.v1\0{url}").as_bytes())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_robots;
+
+    #[test]
+    fn robots_byte_order_mark_does_not_hide_the_first_group() {
+        let policy = parse_robots(b"\xef\xbb\xbfUser-agent: *\nDisallow: /private\n");
+
+        assert!(!policy.allows("/private/page"));
+        assert!(policy.allows("/public"));
+    }
 }
