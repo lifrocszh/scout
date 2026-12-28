@@ -29,6 +29,10 @@ const REQUEST_MIGRATION: [(i32, &str, &str); 11] = [
     (11, "crawl-behaviour", MIGRATION_V11),
 ];
 
+/// Claims the next task in round-robin order over schedule keys. It runs while holding the
+/// run's scheduler row, so the keys after the cursor (`ahead`) and the wrap-around to the
+/// first keys (`wrapped`) are separate walks of scout_crawl_tasks_schedule_claimable in index
+/// order: each stops at the first claimable task. One ORDER BY over both sorts the frontier.
 const CLAIM_ONE_TASK: &str = r#"
 WITH scheduler AS MATERIALIZED (
     SELECT crawl_run_id, last_schedule_key
@@ -55,25 +59,41 @@ WITH scheduler AS MATERIALIZED (
       AND task_attempt_count >= max_task_attempts
       AND EXISTS (SELECT 1 FROM active_run)
     RETURNING task_id
-), candidate AS (
+), ahead AS MATERIALIZED (
     SELECT task.task_id, task.schedule_key, (task.status = 'leased') AS reclaimed_expired
     FROM scout_crawl_tasks AS task
-    CROSS JOIN scheduler
-    JOIN active_run ON active_run.crawl_run_id = scheduler.crawl_run_id
     WHERE task.crawl_run_id = $1
+      AND task.schedule_key > (SELECT COALESCE(last_schedule_key, '') FROM scheduler)
+      AND EXISTS (SELECT 1 FROM active_run)
       AND NOT (task.source_id = ANY($4::TEXT[]))
       AND task.task_attempt_count < task.max_task_attempts
       AND (
           (task.status = 'pending' AND task.retry_at <= clock_timestamp())
           OR (task.status = 'leased' AND task.lease_deadline <= clock_timestamp())
       )
-    ORDER BY CASE
-                 WHEN scheduler.last_schedule_key IS NULL
-                   OR task.schedule_key > scheduler.last_schedule_key THEN 0 ELSE 1
-             END,
-             task.schedule_key, task.retry_at, task.task_id
+    ORDER BY task.schedule_key, task.retry_at, task.task_id
     LIMIT 1
     FOR UPDATE OF task SKIP LOCKED
+), wrapped AS MATERIALIZED (
+    SELECT task.task_id, task.schedule_key, (task.status = 'leased') AS reclaimed_expired
+    FROM scout_crawl_tasks AS task
+    WHERE task.crawl_run_id = $1
+      AND task.schedule_key <= (SELECT COALESCE(last_schedule_key, '') FROM scheduler)
+      AND EXISTS (SELECT 1 FROM active_run)
+      AND NOT EXISTS (SELECT 1 FROM ahead)
+      AND NOT (task.source_id = ANY($4::TEXT[]))
+      AND task.task_attempt_count < task.max_task_attempts
+      AND (
+          (task.status = 'pending' AND task.retry_at <= clock_timestamp())
+          OR (task.status = 'leased' AND task.lease_deadline <= clock_timestamp())
+      )
+    ORDER BY task.schedule_key, task.retry_at, task.task_id
+    LIMIT 1
+    FOR UPDATE OF task SKIP LOCKED
+), candidate AS (
+    SELECT task_id, schedule_key, reclaimed_expired FROM ahead
+    UNION ALL
+    SELECT task_id, schedule_key, reclaimed_expired FROM wrapped
 ), claimed AS (
     UPDATE scout_crawl_tasks AS task
     SET status = 'leased',
