@@ -114,6 +114,27 @@ mod tests {
     }
 
     #[test]
+    fn paired_bootstrap_interval_has_width_for_power_of_two_query_counts() {
+        for count in [2_usize, 4, 8, 16, 32, 64, 128] {
+            let deltas = (0..count)
+                .map(|index| if index % 2 == 0 { 0.25 } else { -0.05 })
+                .collect::<Vec<_>>();
+
+            let interval = paired_bootstrap_ci(&deltas, 7, 2_000);
+
+            // The deltas deviate 0.15 from their mean, so the 95% interval is
+            // about 2 * 1.96 * 0.15 / sqrt(count) wide.
+            let expected_width = 0.588 / (count as f64).sqrt();
+            let width = interval.upper - interval.lower;
+            assert!(
+                width > 0.5 * expected_width && width < 1.5 * expected_width,
+                "{count} queries: {interval:?}"
+            );
+            assert!(interval.lower <= interval.mean && interval.mean <= interval.upper);
+        }
+    }
+
+    #[test]
     fn independent_page_judgments_require_adjudication() {
         let query = EvaluationQuery {
             query_id: "q1".into(),
