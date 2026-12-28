@@ -5,7 +5,11 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Ends the name of a file that a crash during a write may leave behind.
+pub(crate) const TEMPORARY_SUFFIX: &str = ".scout-tmp";
 
 pub(crate) fn sha256_hex(bytes: &[u8]) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -26,18 +30,70 @@ pub(crate) fn new_run_id() -> String {
     )
 }
 
+/// Durably write a file that is never rewritten with other content. An existing
+/// file is accepted only if it holds exactly `bytes`.
 pub(crate) fn write_if_absent(path: &Path, bytes: &[u8]) -> Result<(), Error> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|e| Error::storage(format!("create {}: {e}", parent.display())))?;
+    if path.exists() {
+        verify_file(path, bytes)?;
+        return sync_directory(parent_directory(path));
     }
-    match OpenOptions::new().write(true).create_new(true).open(path) {
-        Ok(mut file) => file
-            .write_all(bytes)
-            .map_err(|e| Error::storage(format!("write {}: {e}", path.display()))),
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(()),
-        Err(e) => Err(Error::storage(format!("create {}: {e}", path.display()))),
+    write_replacing(path, bytes)
+}
+
+/// Durably write a file, replacing any existing one. A crash leaves the old
+/// file, no file or the complete new file at `path`, never a partial one.
+pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), Error> {
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+    let parent = parent_directory(path);
+    fs::create_dir_all(parent)
+        .map_err(|e| Error::storage(format!("create {}: {e}", parent.display())))?;
+    let temporary = parent.join(format!(
+        ".{}.{}-{}{TEMPORARY_SUFFIX}",
+        path.file_name().unwrap_or_default().to_string_lossy(),
+        new_run_id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ));
+    let published = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .and_then(|()| fs::rename(&temporary, path));
+    if let Err(error) = published {
+        let _ = fs::remove_file(&temporary);
+        return Err(Error::storage(format!("write {}: {error}", path.display())));
     }
+    verify_file(path, bytes)?;
+    sync_directory(parent)
+}
+
+fn verify_file(path: &Path, expected: &[u8]) -> Result<(), Error> {
+    let mut digest = Sha256::new();
+    fs::File::open(path)
+        .and_then(|mut file| io::copy(&mut file, &mut digest))
+        .map_err(|e| Error::storage(format!("read {}: {e}", path.display())))?;
+    if digest.finalize() != Sha256::digest(expected) {
+        return Err(Error::storage(format!(
+            "digest mismatch: {} does not hold the expected content",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
+fn parent_directory(path: &Path) -> &Path {
+    path.parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+}
+
+fn sync_directory(directory: &Path) -> Result<(), Error> {
+    fs::File::open(directory)
+        .and_then(|directory| directory.sync_all())
+        .map_err(|e| Error::storage(format!("sync {}: {e}", directory.display())))
 }
 
 pub(crate) fn read_bounded(
@@ -103,4 +159,61 @@ pub(crate) fn trim_snippet(text: &str, limit: usize) -> String {
         .map(|(index, character)| index + character.len_utf8())
         .unwrap_or(0);
     text[..end].trim_end().into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn temp_dir(label: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("scout-storage-{label}-{}", new_run_id()));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn write_if_absent_rejects_an_existing_file_with_other_content() {
+        let dir = temp_dir("truncated");
+        let path = dir.join("bodies/hash");
+        write_if_absent(&path, b"complete body").unwrap();
+        write_if_absent(&path, b"complete body").unwrap();
+
+        // What a crash in the middle of a plain write leaves behind.
+        fs::write(&path, b"compl").unwrap();
+        let error = write_if_absent(&path, b"complete body").unwrap_err();
+
+        assert_eq!(error.code, "storage_failed");
+        assert!(
+            error.message.contains("digest mismatch"),
+            "{}",
+            error.message
+        );
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn write_if_absent_never_exposes_a_partial_file() {
+        let dir = temp_dir("partial");
+        let path = dir.join("body");
+        let bytes = vec![7_u8; 32 * 1024 * 1024];
+        let first_visible_length = std::thread::scope(|scope| {
+            let reader = scope.spawn(|| {
+                loop {
+                    if let Ok(metadata) = fs::metadata(&path) {
+                        return metadata.len();
+                    }
+                }
+            });
+            write_if_absent(&path, &bytes).unwrap();
+            reader.join().unwrap()
+        });
+
+        assert_eq!(first_visible_length, bytes.len() as u64);
+        let names = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name())
+            .collect::<Vec<_>>();
+        assert_eq!(names, ["body"], "temporary file left behind");
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
