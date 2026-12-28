@@ -14,7 +14,7 @@
 //! exactly on at least one of seven bands, so only Pages sharing a band are compared.
 use crate::error::Error;
 use crate::observability::metrics;
-use crate::storage::write_json;
+use crate::storage::write_replacing;
 use crate::url::origin_key;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -238,7 +238,11 @@ pub(crate) struct NearDuplicateReport {
 
 impl NearDuplicateReport {
     pub(crate) fn write(&self, crawl_dir: &Path) -> Result<(), Error> {
-        write_json(&crawl_dir.join(REPORT_FILE), self).map(|_| ())
+        // A repeated materialization of the same run replaces its report.
+        let path = crawl_dir.join(REPORT_FILE);
+        let bytes = serde_json::to_vec_pretty(self)
+            .map_err(|e| Error::storage(format!("serialize {}: {e}", path.display())))?;
+        write_replacing(&path, &bytes)
     }
 
     pub(crate) fn read(crawl_dir: &Path) -> Result<Option<Self>, Error> {
@@ -443,6 +447,9 @@ mod tests {
             .observe_page("https://gauge.example/b", &format!("{base} Edited."))
             .unwrap();
         let report = detector.finish("run-g", "snapshot-g");
+        let mut earlier = report.clone();
+        earlier.page_count = 0;
+        earlier.write(&dir.join("crawls/run-g")).unwrap();
         report.write(&dir.join("crawls/run-g")).unwrap();
         assert_eq!(
             NearDuplicateReport::read(&dir.join("crawls/run-g")).unwrap(),

@@ -12,7 +12,8 @@ use crate::crawl::page_id;
 use crate::error::Error;
 use crate::observability::Events;
 use crate::storage::{
-    jsonl, normalize_text, now, parse_jsonl, sha256_hex, trim_snippet, write_if_absent, write_json,
+    TEMPORARY_SUFFIX, jsonl, normalize_text, now, parse_jsonl, sha256_hex, trim_snippet,
+    write_if_absent, write_json,
 };
 use serde_json::{Value, json};
 use std::collections::{BTreeMap, BTreeSet};
@@ -377,6 +378,23 @@ fn remove_incomplete_artifacts(staging: &Path) -> Result<(), Error> {
             })?;
         }
     }
+    // Checksums cover every file in the directory, so a file that an
+    // interrupted write left behind must not be sealed into the Generation.
+    for entry in fs::read_dir(staging)
+        .map_err(|error| Error::storage(format!("read {}: {error}", staging.display())))?
+    {
+        let path = entry
+            .map_err(|error| Error::storage(format!("read {}: {error}", staging.display())))?
+            .path();
+        if path.to_string_lossy().ends_with(TEMPORARY_SUFFIX) {
+            fs::remove_file(&path).map_err(|error| {
+                Error::storage(format!(
+                    "remove interrupted write {}: {error}",
+                    path.display()
+                ))
+            })?;
+        }
+    }
     Ok(())
 }
 
@@ -513,5 +531,35 @@ fn alias_identity_url(alias: &StoredAlias) -> Option<&str> {
             (requested_url != alias.alias_url).then_some(requested_url)
         }
         _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resume_cleanup_keeps_only_the_build_inputs() {
+        let staging =
+            std::env::temp_dir().join(format!("scout-build-{}", crate::storage::new_run_id()));
+        fs::create_dir_all(staging.join("keyword")).unwrap();
+        for name in [
+            "build-profile.json",
+            "catalog.jsonl",
+            "generation-manifest.json",
+            &format!(".checksums.sha256.run-1-0{TEMPORARY_SUFFIX}"),
+        ] {
+            fs::write(staging.join(name), name).unwrap();
+        }
+
+        remove_incomplete_artifacts(&staging).unwrap();
+
+        let mut names = fs::read_dir(&staging)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect::<Vec<_>>();
+        names.sort();
+        assert_eq!(names, ["build-profile.json", "catalog.jsonl"]);
+        fs::remove_dir_all(staging).unwrap();
     }
 }
