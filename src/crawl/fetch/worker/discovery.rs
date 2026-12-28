@@ -83,9 +83,24 @@ impl<'a> CrawlWorker<'a> {
                     );
                     return Ok(false);
                 };
-                current = current
+                let next = current
                     .join(location)
                     .map_err(|_| Error::fetch("invalid robots redirect location"))?;
+                let next_origin = origin_key(&next);
+                if !self
+                    .config
+                    .sources
+                    .iter()
+                    .any(|source| source.allowed_origins.contains(&next_origin))
+                {
+                    self.emit(
+                        "robots.unavailable",
+                        "failure",
+                        json!({"origin": origin, "reason": "redirect_outside_source_allowlist", "policy": "deny"}),
+                    );
+                    return Ok(false);
+                }
+                current = next;
                 continue;
             }
             if !response.status().is_success() {

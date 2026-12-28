@@ -876,6 +876,81 @@ fn fixture_fetch_failure_is_terminal_item_failure_and_publishes_complete_manifes
 }
 
 #[test]
+fn robots_redirects_stay_on_configured_origins() {
+    // (redirect target is a configured origin, requests it gets, pages captured)
+    for (configured, expected_requests, expected_pages) in [(false, 0, 0), (true, 1, 1)] {
+        let data_dir = temp_dir("robots-redirect");
+        let target = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirect target");
+        let target_origin = format!("http://{}", target.local_addr().expect("target address"));
+        let target_requests = Arc::new(AtomicUsize::new(0));
+        thread::spawn({
+            let target_requests = Arc::clone(&target_requests);
+            move || {
+                for stream in target.incoming() {
+                    let mut stream = stream.expect("accept redirect target request");
+                    target_requests.fetch_add(1, Ordering::SeqCst);
+                    read_request(&mut stream);
+                    response(&mut stream, "text/plain", b"User-agent: *\nAllow: /\n");
+                }
+            }
+        });
+        let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind redirecting server");
+        let origin = format!("http://{}", listener.local_addr().expect("server address"));
+        thread::spawn({
+            let location = format!("Location: {target_origin}/robots.txt\r\n");
+            move || {
+                for stream in listener.incoming() {
+                    let mut stream = stream.expect("accept redirecting server request");
+                    if read_request(&mut stream).starts_with("GET /robots.txt ") {
+                        status_response(&mut stream, "301 Moved Permanently", &location, b"");
+                    } else {
+                        response(&mut stream, "text/html; charset=utf-8", b"<html><body><main><h1>Redirected robots</h1><p>Scout captures useful server rendered documentation content from an explicitly allowlisted fixture source. This paragraph is long enough to satisfy the page admission quality gate and remains stable across repeated crawls. It also gives the bounded crawler enough representative prose to verify deterministic capture.</p></main></body></html>");
+                    }
+                }
+            }
+        });
+        let config = write_config(&data_dir, &origin, "");
+        if configured {
+            let sources = fs::read_to_string(&config).expect("read config").replace(
+                &format!("allowed_origins = [\"{origin}\"]"),
+                &format!("allowed_origins = [\"{origin}\", \"{target_origin}\"]"),
+            );
+            fs::write(&config, sources).expect("allow redirect target");
+        }
+
+        let output = Command::new(env!("CARGO_BIN_EXE_scout"))
+            .args([
+                "crawl",
+                "--config",
+                config.to_str().expect("config path"),
+                "--data-dir",
+                data_dir.to_str().expect("data path"),
+            ])
+            .output()
+            .expect("run scout");
+
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert_eq!(output.status.code(), Some(0), "stderr: {stderr}");
+        assert_eq!(target_requests.load(Ordering::SeqCst), expected_requests);
+        let manifest: Value = serde_json::from_slice(
+            &fs::read(find_single_child(&data_dir, "crawls").join("crawl-manifest.json"))
+                .expect("read crawl manifest"),
+        )
+        .expect("parse crawl manifest");
+        assert_eq!(
+            manifest["pages"].as_array().expect("pages").len(),
+            expected_pages,
+            "stderr: {stderr}"
+        );
+        assert_eq!(
+            stderr.contains("\"reason\":\"redirect_outside_source_allowlist\""),
+            !configured
+        );
+        fs::remove_dir_all(data_dir).expect("cleanup");
+    }
+}
+
+#[test]
 fn transient_fixture_failure_retries_within_attempt_cap() {
     let data_dir = temp_dir("retry");
     let (origin, server) = retrying_fixture_server();
