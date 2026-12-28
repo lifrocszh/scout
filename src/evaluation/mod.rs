@@ -1063,7 +1063,10 @@ pub(crate) fn paired_bootstrap_ci(
             state = state
                 .wrapping_mul(6364136223846793005)
                 .wrapping_add(1442695040888963407);
-            total += deltas[(state as usize) % deltas.len()];
+            // Low bits of this generator repeat every 2^k draws, so `state % len`
+            // draws the same resample each time when `len` is a power of two.
+            // Scale the high bits instead.
+            total += deltas[(((state >> 32) * deltas.len() as u64) >> 32) as usize];
         }
         samples.push(total / deltas.len() as f64);
     }
