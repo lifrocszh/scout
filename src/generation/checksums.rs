@@ -25,11 +25,24 @@ pub(super) fn write_checksums(staging: &Path) -> Result<String, Error> {
     Ok(sha256_hex(&bytes))
 }
 
-pub(super) fn refresh_checksums(staging: &Path) -> Result<String, Error> {
-    let bytes = checksum_payload(staging)?;
-    fs::write(staging.join("checksums.sha256"), &bytes)
-        .map_err(|e| Error::storage(format!("refresh Generation checksums: {e}")))?;
-    Ok(sha256_hex(&bytes))
+/// Records the current `generation-manifest.json`, the only file sealing changes. The other lines
+/// stay as the build wrote them, so they still catch damage since then.
+pub(super) fn refresh_manifest_checksum(staging: &Path) -> Result<(), Error> {
+    const MANIFEST: &str = "generation-manifest.json";
+    let path = staging.join("checksums.sha256");
+    let checksums = fs::read_to_string(&path)
+        .map_err(|e| Error::storage(format!("read Generation checksums: {e}")))?;
+    let digest = file_digest(&staging.join(MANIFEST))
+        .map_err(|e| Error::storage(format!("read Generation manifest: {e}")))?;
+    let refreshed = checksums
+        .lines()
+        .map(|line| match line.split_once("  ") {
+            Some((_, MANIFEST)) => format!("{digest}  {MANIFEST}\n"),
+            _ => format!("{line}\n"),
+        })
+        .collect::<String>();
+    fs::write(&path, refreshed)
+        .map_err(|e| Error::storage(format!("refresh Generation checksums: {e}")))
 }
 
 fn checksum_payload(staging: &Path) -> Result<Vec<u8>, Error> {

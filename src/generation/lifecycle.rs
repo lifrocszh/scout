@@ -1,5 +1,5 @@
 use super::GenerationPointer;
-use super::checksums::refresh_checksums;
+use super::checksums::refresh_manifest_checksum;
 use super::validation::{load_generation_manifest, validate_generation, write_generation_manifest};
 use crate::error::Error;
 use crate::storage::new_run_id;
@@ -12,16 +12,13 @@ use std::path::{Path, PathBuf};
 
 pub(crate) fn activate_generation(data_dir: &Path, generation_id: &str) -> Result<Value, Error> {
     let _lock = GenerationLock::acquire(data_dir)?;
-    let candidate = find_generation_path(data_dir, generation_id)?;
-    let sealed = if candidate
-        .parent()
-        .and_then(Path::file_name)
-        .is_some_and(|name| name == OsStr::new(".staging"))
-    {
-        seal_generation(data_dir, &candidate, generation_id)?
-    } else {
-        candidate
-    };
+    if generation_id.is_empty() || generation_id.contains('/') || generation_id.contains('\\') {
+        return Err(Error::invalid("generation ID is not a safe path component"));
+    }
+    let sealed = data_dir.join("generations").join(generation_id);
+    if !sealed.is_dir() {
+        seal_staged_build(data_dir, generation_id, &sealed)?;
+    }
     let manifest = validate_generation(&sealed, "sealed")?;
     let pointer = GenerationPointer {
         generation_id: manifest.generation_id.clone(),
@@ -181,59 +178,57 @@ impl Drop for GenerationLock {
     }
 }
 
-fn find_generation_path(data_dir: &Path, generation_id: &str) -> Result<PathBuf, Error> {
-    if generation_id.is_empty() || generation_id.contains('/') || generation_id.contains('\\') {
-        return Err(Error::invalid("generation ID is not a safe path component"));
+/// Seals the first usable staged build of the Generation. Every build that finishes stages its own
+/// copy, so a retried build leaves several of the same Generation; the others are then redundant.
+fn seal_staged_build(data_dir: &Path, generation_id: &str, sealed: &Path) -> Result<(), Error> {
+    let mut builds = staged_builds(data_dir, generation_id)?;
+    let mut failure = Error::invalid(format!("Generation {generation_id:?} not found"));
+    for index in 0..builds.len() {
+        match seal_generation(&builds[index], sealed) {
+            Ok(()) => {
+                builds.remove(index);
+                for redundant in builds {
+                    // The Generation is sealed: a copy that cannot be removed only costs space.
+                    let _ = fs::remove_dir_all(redundant);
+                }
+                return Ok(());
+            }
+            Err(error) => failure = error,
+        }
     }
-    let generations = data_dir.join("generations");
-    let sealed = generations.join(generation_id);
-    if sealed.is_dir() {
-        return Ok(sealed);
-    }
-    let staging = generations.join(".staging");
-    let entries = fs::read_dir(&staging)
+    Err(failure)
+}
+
+fn staged_builds(data_dir: &Path, generation_id: &str) -> Result<Vec<PathBuf>, Error> {
+    let entries = fs::read_dir(data_dir.join("generations").join(".staging"))
         .map_err(|e| Error::invalid(format!("read Generation staging directory: {e}")))?;
-    let mut matches = Vec::new();
+    let mut builds = Vec::new();
     for entry in entries {
         let path = entry
             .map_err(|e| Error::storage(format!("read Generation staging entry: {e}")))?
             .path();
-        if !path.is_dir() {
-            continue;
-        }
-        let Ok(manifest) = load_generation_manifest(&path) else {
-            continue;
-        };
-        if manifest.generation_id == generation_id {
-            matches.push(path);
+        if load_generation_manifest(&path)
+            .is_ok_and(|manifest| manifest.generation_id == generation_id)
+        {
+            builds.push(path);
         }
     }
-    match matches.len() {
-        1 => Ok(matches.remove(0)),
-        0 => Err(Error::invalid(format!(
-            "Generation {generation_id:?} not found"
-        ))),
-        _ => Err(Error::invalid(format!(
-            "Generation {generation_id:?} is ambiguous"
-        ))),
-    }
+    builds.sort();
+    Ok(builds)
 }
 
-fn seal_generation(data_dir: &Path, staging: &Path, generation_id: &str) -> Result<PathBuf, Error> {
-    let mut manifest = validate_generation(staging, "validated")?;
-    if manifest.generation_id != generation_id {
-        return Err(Error::invalid(
-            "staging Generation ID does not match activation request",
-        ));
+/// Marks a staged build `sealed` and moves it to `sealed`. An activation that was killed in
+/// between leaves the mark behind, so a build that has it continues from there.
+fn seal_generation(staging: &Path, sealed: &Path) -> Result<(), Error> {
+    if load_generation_manifest(staging)?.status != "sealed" {
+        let mut manifest = validate_generation(staging, "validated")?;
+        manifest.status = "sealed".into();
+        write_generation_manifest(&staging.join("generation-manifest.json"), &mut manifest)?;
     }
-    manifest.status = "sealed".into();
-    write_generation_manifest(&staging.join("generation-manifest.json"), &mut manifest)?;
-    refresh_checksums(staging)?;
-    let final_path = data_dir.join("generations").join(generation_id);
-    fs::rename(staging, &final_path)
-        .map_err(|e| Error::storage(format!("seal Generation {}: {e}", final_path.display())))?;
-    validate_generation(&final_path, "sealed")?;
-    Ok(final_path)
+    refresh_manifest_checksum(staging)?;
+    validate_generation(staging, "sealed")?;
+    fs::rename(staging, sealed)
+        .map_err(|e| Error::storage(format!("seal Generation {}: {e}", sealed.display())))
 }
 
 pub(crate) fn read_pointer(

@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Output};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1128,4 +1128,157 @@ minimum_page_quota = 1
     assert_eq!(manifest["sources"].as_array().expect("sources").len(), 2);
     assert_eq!(manifest["policy"]["max_frontier"], 4);
     fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+fn scout(data_dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_scout"))
+        .args(args)
+        .arg("--data-dir")
+        .arg(data_dir)
+        .output()
+        .expect("run scout")
+}
+
+fn scout_ok(data_dir: &Path, args: &[&str]) -> Output {
+    let output = scout(data_dir, args);
+    assert!(
+        output.status.success(),
+        "scout {args:?} failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    output
+}
+
+/// Crawl the one-page fixture into a new data directory and return its snapshot ID.
+fn crawled_data_dir(label: &str) -> (PathBuf, String) {
+    let data_dir = temp_dir(label);
+    let (origin, server) = fixture_server();
+    let config = write_config(&data_dir, &origin, "");
+    scout_ok(
+        &data_dir,
+        &["crawl", "--config", config.to_str().expect("config path")],
+    );
+    server.join().expect("join fixture server");
+    let snapshot = find_single_child(&data_dir, "corpora");
+    let snapshot_id = snapshot.file_name().expect("snapshot ID");
+    let snapshot_id = snapshot_id.to_str().expect("UTF-8 snapshot ID").to_owned();
+    (data_dir, snapshot_id)
+}
+
+fn staged_generations(data_dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(data_dir.join("generations/.staging"))
+        .expect("read staging directory")
+        .map(|entry| entry.expect("read staging entry").path())
+        .collect()
+}
+
+fn generation_manifest(generation: &Path) -> Value {
+    serde_json::from_slice(
+        &fs::read(generation.join("generation-manifest.json")).expect("read Generation manifest"),
+    )
+    .expect("parse Generation manifest")
+}
+
+/// Build and activate one keyword Generation per snippet limit and return their IDs.
+fn activated_generations<const N: usize>(
+    data_dir: &Path,
+    snapshot_id: &str,
+    snippet_limits: [usize; N],
+) -> [String; N] {
+    snippet_limits.map(|snippet_limit| {
+        write_index_profile(data_dir, snapshot_id, snippet_limit, 384, 5);
+        scout_ok(data_dir, &["index", "build", "--corpus", snapshot_id]);
+        let staged = generation_manifest(&staged_generations(data_dir)[0]);
+        let generation_id = staged["generation_id"].as_str().expect("Generation ID");
+        scout_ok(
+            data_dir,
+            &["index", "activate", "--generation", generation_id],
+        );
+        generation_id.to_owned()
+    })
+}
+
+fn current_generation(data_dir: &Path) -> Value {
+    let pointer: Value =
+        serde_json::from_slice(&fs::read(data_dir.join("CURRENT")).expect("read CURRENT"))
+            .expect("parse CURRENT");
+    pointer["generation_id"].clone()
+}
+
+#[test]
+fn a_generation_built_twice_can_be_activated() {
+    let (data_dir, snapshot_id) = crawled_data_dir("built-twice");
+    write_index_profile(&data_dir, &snapshot_id, 240, 384, 5);
+    for _ in 0..2 {
+        scout_ok(&data_dir, &["index", "build", "--corpus", &snapshot_id]);
+    }
+    let staged = staged_generations(&data_dir);
+    assert_eq!(staged.len(), 2);
+    let manifest = generation_manifest(&staged[0]);
+    assert_eq!(
+        manifest["generation_id"],
+        generation_manifest(&staged[1])["generation_id"]
+    );
+    let generation_id = manifest["generation_id"].as_str().expect("Generation ID");
+    // One damaged copy does not keep the good one from being activated.
+    let first = staged.iter().min().expect("staged build");
+    fs::write(first.join("catalog.jsonl"), b"corrupt\n").expect("damage one staged build");
+
+    scout_ok(
+        &data_dir,
+        &["index", "activate", "--generation", generation_id],
+    );
+
+    assert_eq!(current_generation(&data_dir), generation_id);
+    assert_eq!(
+        staged_generations(&data_dir),
+        Vec::<PathBuf>::new(),
+        "the sealed Generation makes the other copy redundant"
+    );
+    scout_ok(&data_dir, &["index", "verify"]);
+    fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+/// Sealing marks the staged manifest `sealed`, updates the checksums and then renames the
+/// directory. A kill after either write must leave a build that can still be activated, and must
+/// not hide damage to it.
+#[test]
+fn activation_finishes_an_interrupted_seal() {
+    for checksums_updated in [false, true] {
+        let (data_dir, snapshot_id) = crawled_data_dir("interrupted-seal");
+        write_index_profile(&data_dir, &snapshot_id, 240, 384, 5);
+        scout_ok(&data_dir, &["index", "build", "--corpus", &snapshot_id]);
+        let staging = staged_generations(&data_dir).remove(0);
+        let validated_checksums =
+            fs::read(staging.join("checksums.sha256")).expect("read checksums");
+        let manifest = generation_manifest(&staging);
+        let generation_id = manifest["generation_id"].as_str().expect("Generation ID");
+        let activate = ["index", "activate", "--generation", generation_id];
+        scout_ok(&data_dir, &activate);
+        // Put the sealed directory back where the kill would have left it.
+        fs::remove_file(data_dir.join("CURRENT")).expect("remove CURRENT");
+        fs::rename(data_dir.join("generations").join(generation_id), &staging)
+            .expect("undo the rename");
+        if !checksums_updated {
+            fs::write(staging.join("checksums.sha256"), validated_checksums)
+                .expect("undo the checksum update");
+        }
+
+        let profile = staging.join("build-profile.json");
+        let intact = fs::read(&profile).expect("read staged profile");
+        fs::write(&profile, [intact.as_slice(), b"\n"].concat()).expect("damage staged profile");
+        let damaged = scout(&data_dir, &activate);
+        assert!(!damaged.status.success(), "a damaged build was sealed");
+        let stderr = String::from_utf8_lossy(&damaged.stderr);
+        assert!(
+            stderr.contains("checksum mismatch for build-profile.json"),
+            "stderr: {stderr}"
+        );
+        fs::write(&profile, intact).expect("repair staged profile");
+
+        scout_ok(&data_dir, &activate);
+        assert_eq!(current_generation(&data_dir), generation_id);
+        scout_ok(&data_dir, &["index", "verify"]);
+        fs::remove_dir_all(data_dir).expect("cleanup");
+    }
 }
