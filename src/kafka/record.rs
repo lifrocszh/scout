@@ -19,9 +19,9 @@ use std::collections::BTreeMap;
 pub(crate) const RESULT_SCHEMA: &str = "scout.kafka.crawl-result.v1";
 pub(crate) const EVENT_SCHEMA: &str = "scout.kafka.crawl-event.v1";
 
-const SCHEMA: &str = "scout-schema";
+pub(super) const SCHEMA: &str = "scout-schema";
 const EVENT_ID: &str = "scout-event-id";
-const RUN_ID: &str = "scout-crawl-run-id";
+pub(super) const RUN_ID: &str = "scout-crawl-run-id";
 const TASK_ID: &str = "scout-task-id";
 const CAPTURE: &str = "scout-capture";
 const BODY_SHA256: &str = "scout-body-sha256";
@@ -165,6 +165,12 @@ impl EventRecord {
             payload_json,
         })
     }
+}
+
+/// The Crawl run a record of either kind belongs to, read without decoding the rest: the topics
+/// are shared by every run, and a reducer must get past other runs' records whatever they hold.
+pub(crate) fn crawl_run_id(record: &LogRecord) -> Result<String, Error> {
+    header(record, RUN_ID)
 }
 
 fn require_schema(record: &LogRecord, expected: &str) -> Result<(), Error> {

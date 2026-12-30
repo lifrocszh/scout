@@ -11,7 +11,7 @@
 //! The reducer then seals a snapshot with the same materializer as the live path. Snapshot IDs
 //! digest the config and every Page, Alias and Passage record, so equal IDs mean equal content.
 use super::log::{Fetched, Log};
-use super::record::{EventRecord, ResultRecord};
+use super::record::{EventRecord, ResultRecord, crawl_run_id};
 use super::reducer_state::{Position, ReducerState};
 use super::{Topics, failpoint};
 use crate::corpus::{SpoolMaterialization, capture_selection_key, materialize_spooled};
@@ -207,6 +207,13 @@ fn wait_for_topics(
     }
 }
 
+fn undecodable(at: Position<'_>, error: &Error) -> Error {
+    Error::safety(format!(
+        "{} partition {} offset {}: {}",
+        at.topic, at.partition, at.offset, error.message
+    ))
+}
+
 /// Apply one result record unless it belongs to another run or was applied before.
 fn apply_result(
     state: &mut ReducerState,
@@ -218,17 +225,12 @@ fn apply_result(
     summary: &mut ReduceSummary,
     applied_here: &mut u64,
 ) -> Result<(), Error> {
-    let record = ResultRecord::decode(fetched.record).map_err(|error| {
-        Error::safety(format!(
-            "{} partition {} offset {}: {}",
-            at.topic, at.partition, at.offset, error.message
-        ))
-    })?;
-    if record.crawl_run_id != options.run_id {
+    if crawl_run_id(&fetched.record).map_err(|error| undecodable(at, &error))? != options.run_id {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "other_run"]);
         summary.other_run_records += 1;
         return state.skip(at);
     }
+    let record = ResultRecord::decode(fetched.record).map_err(|error| undecodable(at, &error))?;
     if state.is_applied(&record.event_id)? {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "duplicate"]);
         summary.duplicate_results_skipped += 1;
@@ -254,17 +256,12 @@ fn apply_event(
     fetched: Fetched,
     summary: &mut ReduceSummary,
 ) -> Result<(), Error> {
-    let record = EventRecord::decode(fetched.record).map_err(|error| {
-        Error::safety(format!(
-            "{} partition {} offset {}: {}",
-            at.topic, at.partition, at.offset, error.message
-        ))
-    })?;
-    if record.event.crawl_run_id() != options.run_id {
+    if crawl_run_id(&fetched.record).map_err(|error| undecodable(at, &error))? != options.run_id {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "other_run"]);
         summary.other_run_records += 1;
         return state.skip(at);
     }
+    let record = EventRecord::decode(fetched.record).map_err(|error| undecodable(at, &error))?;
     let inserted = state.record_event(
         at,
         record.event.event_id(),
@@ -444,4 +441,98 @@ fn write_body(crawl_dir: &Path, sha256: &str, body: &[u8]) -> Result<(), Error> 
         return Err(Error::storage(format!("write replica body: {error}")));
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::log::LogRecord;
+    use super::super::record;
+    use super::*;
+
+    const RUN: &str = "run-requested";
+
+    fn with_reducer(name: &str, test: impl FnOnce(&mut ReducerState, &ReduceOptions<'_>)) {
+        let dir = std::env::temp_dir().join(format!(
+            "scout-reducer-{name}-{}-{}",
+            std::process::id(),
+            new_run_id()
+        ));
+        let mut state = ReducerState::open(&dir).expect("open state");
+        let topics = Topics::new("scout").expect("topics");
+        let options = ReduceOptions {
+            bootstrap: "unused",
+            run_id: RUN,
+            config_path: Path::new("unused"),
+            data_dir: &dir,
+            topics: &topics,
+            follow: false,
+            poll_interval: Duration::ZERO,
+            record_delay: Duration::ZERO,
+        };
+        test(&mut state, &options);
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A record this build cannot decode: a later schema, or plain damage.
+    fn unknown_schema(offset: i64, run_id: &str) -> Fetched {
+        Fetched {
+            offset,
+            record: LogRecord {
+                key: run_id.as_bytes().to_vec(),
+                value: b"{".to_vec(),
+                headers: BTreeMap::from([
+                    (record::SCHEMA.to_owned(), b"scout.kafka.later.v9".to_vec()),
+                    (record::RUN_ID.to_owned(), run_id.as_bytes().to_vec()),
+                ]),
+            },
+        }
+    }
+
+    #[test]
+    fn an_undecodable_record_stops_only_the_reducer_of_its_own_run() {
+        with_reducer("undecodable", |state, options| {
+            let spool = CaptureSpool::open(options.data_dir, 10).expect("open spool");
+            let mut summary = ReduceSummary::default();
+            let results = Position {
+                topic: &options.topics.results,
+                partition: 0,
+                offset: 0,
+            };
+            let events = Position {
+                topic: &options.topics.events,
+                partition: 0,
+                offset: 0,
+            };
+            for (at, run_id, stops) in [
+                (results, "run-other", false),
+                (events, "run-other", false),
+                (results, RUN, true),
+                (events, RUN, true),
+            ] {
+                let fetched = unknown_schema(at.offset, run_id);
+                let applied = if at.topic == options.topics.results {
+                    apply_result(
+                        state,
+                        &spool,
+                        options.data_dir,
+                        options,
+                        at,
+                        fetched,
+                        &mut summary,
+                        &mut 0,
+                    )
+                } else {
+                    apply_event(state, options, at, fetched, &mut summary)
+                };
+                assert_eq!(
+                    applied.is_err(),
+                    stops,
+                    "{} record of {run_id}: {applied:?}",
+                    at.topic
+                );
+            }
+            assert_eq!(summary.other_run_records, 2);
+            assert_eq!(state.next_offset(&options.topics.events, 0).unwrap(), 1);
+        });
+    }
 }
