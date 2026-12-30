@@ -454,6 +454,7 @@ fn emit_stale(ctx: &WorkerContext, lease: &proto::Lease) {
 }
 
 /// Deliver a finished result, keeping it and its lease through outages until the lease is over.
+/// A result that the coordinator will not take fails its task instead of the worker.
 async fn report_result(
     ctx: &WorkerContext,
     mut held: HeldLease,
@@ -466,6 +467,13 @@ async fn report_result(
         discovered_urls: report.discovered_urls,
         rejection_reason: report.rejection_reason,
     };
+    // Sending it would break the stream, which looks like a transport error.
+    let size = prost::Message::encoded_len(&completion);
+    if size > MAX_RPC_MESSAGE_BYTES {
+        let reason = format!("{size} bytes exceed the {MAX_RPC_MESSAGE_BYTES} byte message limit");
+        return report_failure(ctx, held, result_rejected(&reason)).await;
+    }
+    let mut refused_since = None;
     let response = loop {
         let renew_at = Instant::now() + ctx.config.renew_after;
         let rpc_measurement = super::metrics::RpcScope::new("complete_task");
@@ -496,8 +504,26 @@ async fn report_result(
                 }
                 // A rejection decides nothing: a completion whose reply was lost also ends the
                 // lease, and only repeating it tells the two apart.
-                let _ = renew(ctx, &mut held).await;
+                let renewed = renew(ctx, &mut held).await;
                 completion.lease = Some(held.lease.clone());
+                // A coordinator that renews but never takes the result would hold it forever.
+                if !matches!(renewed, Ok(true)) || !rpc::is_transient(&status) {
+                    refused_since = None;
+                } else if refused_since.get_or_insert_with(Instant::now).elapsed()
+                    > rpc::OUTAGE_LIMIT
+                {
+                    return report_failure(ctx, held, result_rejected(status.message())).await;
+                }
+            }
+            Err(status)
+                if matches!(
+                    status.code(),
+                    tonic::Code::InvalidArgument
+                        | tonic::Code::PermissionDenied
+                        | tonic::Code::OutOfRange
+                ) =>
+            {
+                return report_failure(ctx, held, result_rejected(status.message())).await;
             }
             Err(status) => {
                 return Err(Error::storage(format!("report task completion: {status}")));
@@ -518,6 +544,10 @@ async fn report_result(
         serde_json::json!({"worker_id": ctx.worker_id, "task_id": held.lease.task_id, "capture_received": response.capture_received, "accepted_discovered_count": response.accepted_discovered_count, "rejected_discovered_count": response.rejected_discovered_count, "target_reached": response.target_reached}),
     );
     Ok(())
+}
+
+fn result_rejected(reason: &str) -> Error {
+    Error::safety(format!("result was rejected: {reason}"))
 }
 
 async fn report_failure(ctx: &WorkerContext, held: HeldLease, error: Error) -> Result<(), Error> {

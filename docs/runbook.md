@@ -203,6 +203,9 @@ Workers cannot reach the coordinator at all.
   `dead_lettered_at` set, and `last_error` says why. The run still completes without that page.
   After fixing the cause, `scout dlq list --run-id <run>` shows them and
   `scout dlq requeue --run-id <run> --all` puts them back (not exercised by the suite).
+- **A result was rejected.** `last_error` says `result was rejected`: the capture is larger than one
+  32 MiB RPC message, or the coordinator's checks refused it. The task fails like any other and the
+  worker goes on. Lower `max_decoded_body_bytes` if such pages should be skipped at once.
 - **A container stays down.** `restart: on-failure:10` gives up after ten failed starts in a row;
   `docker compose logs <service>` has the reason. A clean exit (0) is never restarted: that is the
   crawl finishing.

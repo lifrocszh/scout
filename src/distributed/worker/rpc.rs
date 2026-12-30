@@ -12,7 +12,7 @@ type Client = proto::coordinator_client::CoordinatorClient<tonic::transport::Cha
 
 /// How long a call that is not tied to a lease keeps trying an unreachable coordinator before the
 /// worker gives up, so that a coordinator that is gone for good still ends its workers.
-const OUTAGE_LIMIT: Duration = Duration::from_secs(30);
+pub(super) const OUTAGE_LIMIT: Duration = Duration::from_secs(30);
 const MIN_RETRY_DELAY: Duration = Duration::from_millis(25);
 const MAX_RETRY_DELAY: Duration = Duration::from_secs(1);
 /// Shortest time an ordinary call gets to answer.

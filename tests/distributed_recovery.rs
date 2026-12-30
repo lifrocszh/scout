@@ -189,6 +189,17 @@ impl Fixture {
                                 "temporary failure".into(),
                             ),
                             "/large" => ("200 OK", "text/html", "", "x".repeat(8192)),
+                            // Within the body limit, but its capture (body, content, identity
+                            // and blocks) is larger than one RPC message.
+                            "/huge" => (
+                                "200 OK",
+                                "text/html",
+                                "",
+                                format!(
+                                    "<html><title>Huge</title><body><main><p>{}</p></main></body></html>",
+                                    "deterministic oversized prose ".repeat(300_000)
+                                ),
+                            ),
                             "/missing" => ("404 Not Found", "text/plain", "", "missing".into()),
                             _ => (
                                 "200 OK",
@@ -1116,6 +1127,41 @@ fn worker_keeps_its_finished_capture_through_a_coordinator_restart() {
         "worker_rides_out_restart",
         serde_json::json!({"run_id": run.id, "captures": paths.len(), "slow_page_fetches": 1}),
     );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn undeliverable_capture_fails_its_task_not_the_worker() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/huge", "/one"])], 20, 0, 50, 20);
+    let config = run.dir.join("sources.toml");
+    let sources = fs::read_to_string(&config)
+        .unwrap()
+        .replace(
+            "\nmax_decoded_body_bytes = 2048\n",
+            "\nmax_decoded_body_bytes = 16777216\nmax_extraction_bytes = 16777216\nmax_extraction_millis = 60000\n",
+        )
+        .replace(
+            "\nrequest_timeout_seconds = 1\n",
+            "\nrequest_timeout_seconds = 10\n",
+        );
+    fs::write(&config, sources).unwrap();
+    let _coordinator = run.coordinator("undeliverable");
+    run.finish_workers(&mut [run.worker("steady-worker", None)]);
+
+    let task = run
+        .database
+        .query_one(
+            "SELECT status, task_attempt_count, last_error FROM scout_crawl_tasks
+             WHERE crawl_run_id=$1 AND normalized_url LIKE '%/huge'",
+            &[&run.id],
+        )
+        .unwrap();
+    assert_eq!(task.get::<_, &str>(0), "failed");
+    assert_eq!(task.get::<_, i32>(1), 2);
+    let reason: String = task.get(2);
+    assert!(reason.contains("result was rejected"), "{reason}");
+    assert_eq!(run.count("scout_crawl_tasks", "status='succeeded'"), 1);
 }
 
 #[test]
