@@ -75,14 +75,9 @@ pub(crate) fn parse_robots(body: &[u8]) -> RobotsPolicy {
     let mut sitemaps = BTreeSet::new();
     let body = body.strip_prefix(b"\xef\xbb\xbf").unwrap_or(body);
     for raw_line in String::from_utf8_lossy(body).lines() {
+        // Blank and comment-only lines carry no meaning: only a User-agent line that follows a
+        // rule ends a group (RFC 9309).
         let line = raw_line.split('#').next().unwrap_or("").trim();
-        if line.is_empty() {
-            if !current.agents.is_empty() {
-                groups.push(current);
-                current = RobotsGroup::default();
-            }
-            continue;
-        }
         let Some((field, value)) = line.split_once(':') else {
             continue;
         };
@@ -172,5 +167,22 @@ mod tests {
 
         assert!(!policy.allows("/private/page"));
         assert!(policy.allows("/public"));
+    }
+    #[test]
+    fn robots_comments_and_blank_lines_do_not_end_a_group() {
+        for robots in [
+            "User-agent: *\n# admin area\nDisallow: /private/\n",
+            "User-agent: *\n\nDisallow: /private/\n",
+            "User-agent: *\nDisallow: /other/\n\nDisallow: /private/\n",
+            "User-agent: *\n\nUser-agent: OtherBot\nDisallow: /private/\n",
+        ] {
+            assert!(
+                !parse_robots(robots.as_bytes()).allows("/private/a"),
+                "{robots:?}"
+            );
+        }
+        // The next User-agent line after a rule does end it.
+        let policy = parse_robots(b"User-agent: *\nAllow: /\nUser-agent: OtherBot\nDisallow: /\n");
+        assert!(policy.allows("/private/a"));
     }
 }
