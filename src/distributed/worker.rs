@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::observability::metrics::{self, Role};
 use crate::observability::{Events, emit_shared, set_ready, start_exporter};
 use crate::storage::{new_run_id, sha256_hex};
-use crate::url::{normalize_url, origin_key};
+use crate::url::{normalize_url, origin_key, path_and_query};
 use ::url::Url;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -1142,7 +1142,7 @@ async fn ensure_robots(
                     protocol_version: PROTOCOL_VERSION,
                     lease: Some(lease.clone()),
                     origin: origin.clone(),
-                    path: parsed.path().to_owned(),
+                    path: path_and_query(&parsed).to_owned(),
                 },
                 |mut client, request| async move { client.robots_decision(request).await },
             )

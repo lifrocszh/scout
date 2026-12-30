@@ -950,6 +950,80 @@ fn robots_redirects_stay_on_configured_origins() {
     }
 }
 
+/// Crawl an origin with these robots rules whose start page links to `links`, and return the
+/// paths that were requested.
+fn requested_paths(robots: &'static str, links: &[&str]) -> Vec<String> {
+    let data_dir = temp_dir("robots-rules");
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture server");
+    let origin = format!("http://{}", listener.local_addr().expect("server address"));
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    thread::spawn({
+        let requests = Arc::clone(&requests);
+        let anchors = links
+            .iter()
+            .map(|link| format!("<a href=\"{link}\">Link</a>"))
+            .collect::<String>();
+        move || {
+            for stream in listener.incoming() {
+                let mut stream = stream.expect("accept fixture request");
+                let request = read_request(&mut stream);
+                let path = request.split_whitespace().nth(1).expect("request path");
+                requests.lock().expect("requests").push(path.to_owned());
+                if path == "/robots.txt" {
+                    response(&mut stream, "text/plain", robots.as_bytes());
+                } else {
+                    let page = format!(
+                        "<html><body><main><h1>{path}</h1><p>Scout captures useful server rendered documentation content from an explicitly allowlisted fixture source. This paragraph is long enough to satisfy the page admission quality gate and remains stable across repeated crawls. It also gives the bounded crawler enough representative prose to verify deterministic capture.</p>{anchors}</main></body></html>"
+                    );
+                    response(&mut stream, "text/html; charset=utf-8", page.as_bytes());
+                }
+            }
+        }
+    });
+    let config = write_config(&data_dir, &origin, "min_start_spacing_ms = 0");
+    let sources = fs::read_to_string(&config)
+        .expect("read config")
+        .replace("page_target = 1\n", "page_target = 100\n");
+    fs::write(&config, sources).expect("raise page target");
+
+    let output = Command::new(env!("CARGO_BIN_EXE_scout"))
+        .args([
+            "crawl",
+            "--config",
+            config.to_str().expect("config path"),
+            "--data-dir",
+            data_dir.to_str().expect("data path"),
+        ])
+        .output()
+        .expect("run scout");
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    fs::remove_dir_all(data_dir).expect("cleanup");
+    let mut paths = requests.lock().expect("requests").clone();
+    paths.sort();
+    paths
+}
+
+#[test]
+fn robots_rules_apply_to_queries_and_escaped_paths() {
+    let paths = requested_paths(
+        "User-agent: *\nDisallow: /docs/?\nDisallow: /search?q=\nDisallow: /café\nDisallow: /private/\n",
+        &[
+            "/docs/",
+            "/docs/?x=1",
+            "/search?p=1",
+            "/search?q=z",
+            "/café",
+            "/%70rivate/a",
+        ],
+    );
+    assert_eq!(paths, ["/", "/docs/", "/robots.txt", "/search?p=1"]);
+}
+
 #[test]
 fn transient_fixture_failure_retries_within_attempt_cap() {
     let data_dir = temp_dir("retry");

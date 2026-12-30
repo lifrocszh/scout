@@ -1,3 +1,5 @@
+use crate::url::normalize_escapes;
+
 #[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct RobotsPolicy {
     pub(crate) groups: Vec<RobotsGroup>,
@@ -17,13 +19,17 @@ pub(crate) struct RobotsRule {
 }
 
 impl RobotsPolicy {
+    /// Whether the rules allow a URL's path and query.
     pub(crate) fn allows(&self, path: &str) -> bool {
+        // Only a rule can hold a wildcard, so these characters are literal here.
+        let path = normalize_escapes(path)
+            .replace('*', "%2A")
+            .replace('$', "%24");
         let has_specific_group = self
             .groups
             .iter()
             .any(|group| group.agents.iter().any(|agent| agent == "scout"));
-        let mut rules = self
-            .groups
+        self.groups
             .iter()
             .filter(|group| {
                 group.agents.iter().any(|agent| {
@@ -35,16 +41,11 @@ impl RobotsPolicy {
                 })
             })
             .flat_map(|group| group.rules.iter())
-            .filter(|rule| !rule.path.is_empty() && matches(&rule.path, path))
-            .collect::<Vec<_>>();
-        rules.sort_by(|left, right| {
-            right
-                .path
-                .len()
-                .cmp(&left.path.len())
-                .then_with(|| right.allow.cmp(&left.allow))
-        });
-        rules.first().map(|rule| rule.allow).unwrap_or(true)
+            .filter(|rule| !rule.path.is_empty())
+            .map(|rule| (normalize_escapes(&rule.path), rule.allow))
+            .filter(|(pattern, _)| matches(pattern, &path))
+            .max_by_key(|(pattern, allow)| (pattern.len(), *allow))
+            .is_none_or(|(_, allow)| allow)
     }
 }
 
@@ -56,11 +57,12 @@ fn matches(pattern: &str, path: &str) -> bool {
         Some(pattern) => (pattern, true),
         None => (pattern, false),
     };
+    let pattern = pattern.replace('$', "%24");
     let Some((start, tail)) = pattern.split_once('*') else {
         return if to_end {
             path == pattern
         } else {
-            path.starts_with(pattern)
+            path.starts_with(&pattern)
         };
     };
     let Some(mut rest) = path.strip_prefix(start) else {
@@ -134,5 +136,42 @@ mod tests {
         let started = std::time::Instant::now();
         assert!(allows(&rules, &format!("/{}", "a".repeat(8_000))));
         assert!(started.elapsed() < std::time::Duration::from_secs(1));
+    }
+
+    #[test]
+    fn robots_rules_cover_the_query() {
+        for (rule, denied, allowed) in [
+            ("/docs/?", "/docs/?x=1", "/docs/"),
+            ("/search?q=", "/search?q=z", "/search?p=z"),
+            ("/*?", "/a?b", "/a"),
+            ("/a$", "/a", "/a?b"),
+        ] {
+            let rules = format!("Disallow: {rule}");
+            assert!(!allows(&rules, denied), "{rule} must match {denied}");
+            assert!(allows(&rules, allowed), "{rule} must not match {allowed}");
+        }
+    }
+
+    #[test]
+    fn robots_rules_match_every_spelling_of_a_path() {
+        for (rule, path) in [
+            ("/café", "/caf%C3%A9"),
+            ("/caf%c3%a9", "/caf%C3%A9"),
+            ("/private/", "/%70rivate/a"),
+            ("/%70rivate/", "/private/a"),
+            ("/a b", "/a%20b"),
+            ("/a%2Ab", "/a*b"),
+            ("/a$b", "/a%24b"),
+        ] {
+            assert!(
+                !allows(&format!("Disallow: {rule}"), path),
+                "{rule} must match {path}"
+            );
+        }
+        // An escaped reserved character is not the same as the character itself.
+        assert!(allows("Disallow: /a/b", "/a%2Fb"));
+        assert!(allows("Disallow: /a%2Ab", "/axb"));
+        // Both rules are the same length once normalized, so Allow wins.
+        assert!(allows("Disallow: /caf%C3%A9\nAllow: /café", "/caf%C3%A9"));
     }
 }

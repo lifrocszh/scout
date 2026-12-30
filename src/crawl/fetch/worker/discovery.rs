@@ -8,7 +8,7 @@ use super::CrawlWorker;
 use crate::crawl::{MAX_ROBOTS_BYTES, RobotsPolicy};
 use crate::error::Error;
 use crate::storage::sha256_hex;
-use crate::url::origin_key;
+use crate::url::{origin_key, path_and_query};
 use ::url::Url;
 use reqwest::header::LOCATION;
 use serde_json::json;
@@ -22,7 +22,7 @@ impl<'a> CrawlWorker<'a> {
         let cache_ttl = Duration::from_secs(self.config.robots_cache_seconds);
         if let Some((_, allowed)) =
             self.coordinator
-                .fresh_robots_policy(&origin, parsed.path(), cache_ttl)
+                .fresh_robots_policy(&origin, path_and_query(&parsed), cache_ttl)
         {
             return Ok(allowed);
         }
@@ -30,7 +30,7 @@ impl<'a> CrawlWorker<'a> {
         let _robots_guard = robots_lock.lock().expect("robots origin lock");
         if let Some((_, allowed)) =
             self.coordinator
-                .fresh_robots_policy(&origin, parsed.path(), cache_ttl)
+                .fresh_robots_policy(&origin, path_and_query(&parsed), cache_ttl)
         {
             return Ok(allowed);
         }
@@ -39,10 +39,11 @@ impl<'a> CrawlWorker<'a> {
             let mut response = match self.request(&current, "robots") {
                 Ok(response) => response,
                 Err(error) => {
-                    if let Some((body_sha256, allowed)) =
-                        self.coordinator
-                            .fresh_robots_policy(&origin, parsed.path(), cache_ttl)
-                    {
+                    if let Some((body_sha256, allowed)) = self.coordinator.fresh_robots_policy(
+                        &origin,
+                        path_and_query(&parsed),
+                        cache_ttl,
+                    ) {
                         self.emit("robots.cache_used", "success", json!({"origin": origin, "body_sha256": body_sha256, "reason": error.code}));
                         return Ok(allowed);
                     }
@@ -134,7 +135,7 @@ impl<'a> CrawlWorker<'a> {
             let body_sha256 = sha256_hex(&body);
             let rules = parse_robots(&body);
             let sitemap_page_count = self.expand_sitemaps(&origin, &rules)?;
-            let allowed = rules.allows(parsed.path());
+            let allowed = rules.allows(path_and_query(&parsed));
             self.coordinator.cache_robots(
                 origin,
                 CachedRobots {
@@ -176,7 +177,7 @@ impl<'a> CrawlWorker<'a> {
                 continue;
             }
             let sitemap = Url::parse(&sitemap_url).expect("normalized sitemap URL parses");
-            if !rules.allows(sitemap.path()) {
+            if !rules.allows(path_and_query(&sitemap)) {
                 self.emit(
                     "sitemap.unavailable",
                     "failure",
