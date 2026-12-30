@@ -65,6 +65,14 @@ pub(crate) fn normalize_escapes(value: &str) -> String {
     normalized
 }
 
+/// Whether the URL's path, however it is spelled, starts with one of the denied prefixes.
+pub(crate) fn path_is_denied(url: &Url, deny_prefixes: &[String]) -> bool {
+    let path = normalize_escapes(url.path());
+    deny_prefixes
+        .iter()
+        .any(|prefix| path.starts_with(&normalize_escapes(prefix)))
+}
+
 pub(crate) fn origin_key(url: &Url) -> String {
     let host = url.host_str().unwrap_or_default();
     let host = if host.contains(':') {

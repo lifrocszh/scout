@@ -11,7 +11,7 @@ use crate::error::Error;
 use crate::observability::metrics::{self, Role};
 use crate::observability::{Events, emit_shared, set_ready, start_exporter};
 use crate::storage::{new_run_id, sha256_hex};
-use crate::url::{normalize_url, origin_key, path_and_query};
+use crate::url::{normalize_url, origin_key, path_and_query, path_is_denied};
 use ::url::Url;
 use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -876,10 +876,7 @@ fn owner_for_worker<'a>(ctx: &'a WorkerContext, value: &str) -> Option<&'a proto
                 .path_prefixes
                 .iter()
                 .any(|prefix| url.path().starts_with(prefix))
-            && !source
-                .deny_path_prefixes
-                .iter()
-                .any(|prefix| url.path().starts_with(prefix))
+            && !path_is_denied(&url, &source.deny_path_prefixes)
             && (!source.explicit_allowed_urls || source.allowed_urls.contains(&normalized))
     })
 }

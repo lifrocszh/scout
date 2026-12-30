@@ -1,7 +1,7 @@
 use super::super::robots::{RobotsGroup, RobotsPolicy, RobotsRule};
 use super::super::{Config, Source};
 use crate::storage::sha256_hex;
-use crate::url::{normalize_url, origin_key};
+use crate::url::{normalize_url, origin_key, path_is_denied};
 use ::url::Url;
 use std::collections::BTreeSet;
 
@@ -47,10 +47,7 @@ impl Source {
                 .path_prefixes
                 .iter()
                 .any(|prefix| url.path().starts_with(prefix))
-            && !self
-                .deny_path_prefixes
-                .iter()
-                .any(|prefix| url.path().starts_with(prefix))
+            && !path_is_denied(&url, &self.deny_path_prefixes)
             && self
                 .allowed_urls
                 .as_ref()
@@ -160,6 +157,8 @@ pub(crate) fn page_id(url: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::parse_robots;
+    use crate::crawl::load_config;
+    use std::path::Path;
 
     #[test]
     fn robots_byte_order_mark_does_not_hide_the_first_group() {
@@ -184,5 +183,23 @@ mod tests {
         // The next User-agent line after a rule does end it.
         let policy = parse_robots(b"User-agent: *\nAllow: /\nUser-agent: OtherBot\nDisallow: /\n");
         assert!(policy.allows("/private/a"));
+    }
+
+    #[test]
+    fn deny_prefixes_cover_every_spelling_of_a_path() {
+        let config = Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/data/configs/sources-500.toml"
+        ));
+        let mut source = load_config(config).unwrap().sources.remove(0);
+        source.allowed_origins = vec!["https://docs.example".into()];
+        source.path_prefixes = vec!["/".into()];
+        source.allowed_urls = None;
+        source.deny_path_prefixes = vec!["/private/".into(), "/café".into()];
+        assert!(source.owns("https://docs.example/public"));
+        for denied in ["/private/a", "/%70rivate/a", "/café"] {
+            let url = format!("https://docs.example{denied}");
+            assert!(!source.owns(&url), "{url}");
+        }
     }
 }
