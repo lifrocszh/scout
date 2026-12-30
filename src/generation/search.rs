@@ -10,9 +10,12 @@ use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tantivy::collector::TopDocs;
-use tantivy::query::{EmptyQuery, Query, QueryParser, QueryParserError};
-use tantivy::schema::Value as TantivyValue;
-use tantivy::{Index, TantivyDocument};
+use tantivy::query::{
+    BooleanQuery, ConstScoreQuery, EmptyQuery, Occur, Query, QueryParser, QueryParserError,
+    TermQuery,
+};
+use tantivy::schema::{Field, IndexRecordOption, Value as TantivyValue};
+use tantivy::{Index, TantivyDocument, Term};
 
 pub(crate) fn load_active_generation(data_dir: &Path) -> Result<LoadedGeneration, Error> {
     for pointer_name in ["CURRENT", "PREVIOUS"] {
@@ -114,7 +117,10 @@ pub(crate) fn keyword_hits<'a>(
     parser.set_field_boost(title, generation.profile.title_boost as f32);
     parser.set_field_boost(heading, generation.profile.heading_boost as f32);
     parser.set_field_boost(body, generation.profile.body_boost as f32);
-    let parsed = keyword_query(&parser, query);
+    let mut parsed = keyword_query(&parser, query);
+    if let Some(source) = source {
+        parsed = within_source(parsed, source_id, source);
+    }
     let catalog_by_passage = generation
         .catalog
         .iter()
@@ -141,18 +147,25 @@ pub(crate) fn keyword_hits<'a>(
         else {
             continue;
         };
-        let document_source = document
-            .get_first(source_id)
-            .and_then(|value| value.as_str())
-            .unwrap_or_default();
-        if source.is_some_and(|expected| expected != document_source) {
-            continue;
-        }
         if let Some(record) = catalog_by_passage.get(passage).copied() {
             hits.push((score, record));
         }
     }
     Ok(hits)
+}
+
+/// Restricts `query` to one Source. The filter is part of the query, so other Sources cannot use
+/// up the candidates, and it adds nothing to the BM25 scores.
+fn within_source(query: Box<dyn Query>, field: Field, source: &str) -> Box<dyn Query> {
+    let term = Term::from_field_text(field, source);
+    let filter = ConstScoreQuery::new(
+        Box::new(TermQuery::new(term, IndexRecordOption::Basic)),
+        0.0,
+    );
+    Box::new(BooleanQuery::new(vec![
+        (Occur::Must, query),
+        (Occur::Must, Box::new(filter)),
+    ]))
 }
 
 /// Builds the keyword query for user text. The text is plain text, never Tantivy's query language:
@@ -236,16 +249,21 @@ pub(crate) fn semantic_hits_for_query<'a>(
         .map(|record| (record.vector_key, record))
         .collect::<HashMap<_, _>>();
     let mut hits = Vec::new();
-    let matches = semantic_index
-        .search(&query_vector, generation.profile.candidate_depth.max(1))
-        .map_err(|error| Error::not_ready(format!("semantic search failed: {error}")))?;
+    let depth = generation.profile.candidate_depth.max(1);
+    // Filter inside the index, so other Sources cannot use up the candidates.
+    let matches = match source {
+        Some(source) => semantic_index.filtered_search(&query_vector, depth, |key| {
+            by_key
+                .get(&key)
+                .is_some_and(|record| record.source_id == source)
+        }),
+        None => semantic_index.search(&query_vector, depth),
+    }
+    .map_err(|error| Error::not_ready(format!("semantic search failed: {error}")))?;
     for (key, distance) in matches.keys.iter().zip(matches.distances.iter()) {
         let Some(record) = by_key.get(key).copied() else {
             continue;
         };
-        if source.is_some_and(|source| source != record.source_id) {
-            continue;
-        }
         let score = 1.0 - distance;
         hits.push((score, record));
     }
@@ -305,7 +323,7 @@ pub(crate) fn hybrid_hits<'a>(
 mod tests {
     use super::*;
     use tantivy::doc;
-    use tantivy::schema::{Field, IndexRecordOption, Schema, TextFieldIndexing, TextOptions};
+    use tantivy::schema::{Schema, TextFieldIndexing, TextOptions};
 
     const DOCS: &[(&str, &str, &str)] = &[
         (

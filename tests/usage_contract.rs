@@ -882,3 +882,168 @@ fn partial_generation_modes_build_verify_and_reject_unavailable_searches() {
         }
     }
 }
+
+/// Serve HTML pages until the test process ends. Every other path but `/robots.txt` is a 404.
+fn static_site(pages: Vec<(String, String)>) -> String {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind static site");
+    let origin = format!(
+        "http://{}",
+        listener.local_addr().expect("static site address")
+    );
+    thread::spawn(move || {
+        for stream in listener.incoming() {
+            let mut stream = stream.expect("accept static site request");
+            let request = read_request(&mut stream);
+            let path = request.split(' ').nth(1).unwrap_or_default();
+            if path == "/robots.txt" {
+                fixture_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/plain",
+                    b"User-agent: *\nAllow: /\n",
+                );
+            } else if let Some((_, html)) = pages.iter().find(|(known, _)| known == path) {
+                fixture_response(
+                    &mut stream,
+                    "200 OK",
+                    "text/html; charset=utf-8",
+                    html.as_bytes(),
+                );
+            } else {
+                fixture_response(&mut stream, "404 Not Found", "text/plain", b"missing");
+            }
+        }
+    });
+    origin
+}
+
+/// Crawl eight `alpha` pages about widget calibration and one `beta` page that only mentions it,
+/// then build and activate a hybrid Generation with the profile's `candidate_depth` of 5.
+fn widget_generation(label: &str) -> TempDir {
+    let page = |title: &str, body: &str| {
+        format!(
+            r#"<!doctype html><html lang="en"><head><title>{title}</title></head><body><main><h1>{title}</h1><p>{body}</p></main></body></html>"#
+        )
+    };
+    let mut pages = (1..=8)
+        .map(|number| {
+            (
+                format!("/alpha/{number}"),
+                page(
+                    &format!("Widget calibration {number}"),
+                    &format!(
+                        "{} for bench number {number}, repeated until the reading is stable and the bench log is signed by the operator on duty.",
+                        "widget calibration ".repeat(12)
+                    ),
+                ),
+            )
+        })
+        .collect::<Vec<_>>();
+    pages.push((
+        "/beta/1".into(),
+        page(
+            "Workshop safety",
+            "Wear gloves and eye protection near every machine, keep the floor dry, store solvents in the metal cabinet and report each spill to the shift lead before you continue. Only trained staff may start a widget calibration run, and nobody works alone in the evening. The first aid kit hangs next to the door and is checked once a month by the shift lead.",
+        ),
+    ));
+    let source = |name: &str, seeds: Vec<String>| {
+        format!(
+            "\n[[sources]]\nsource_id = \"{name}\"\nseeds = {seeds:?}\nallowed_origins = [\"ORIGIN\"]\npath_prefixes = [\"/{name}\"]\n"
+        )
+    };
+    let seeds = |name: &str| {
+        pages
+            .iter()
+            .filter(|(path, _)| path.starts_with(&format!("/{name}/")))
+            .map(|(path, _)| format!("ORIGIN{path}"))
+            .collect::<Vec<_>>()
+    };
+    let config = format!(
+        "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\nuser_agent = \"ScoutUsageContract/1.0\"\npage_target = {}\nmax_attempts = 1\nretry_backoff_ms = 0\n{}{}",
+        pages.len(),
+        source("alpha", seeds("alpha")),
+        source("beta", seeds("beta")),
+    );
+    let data_dir = TempDir::new(label);
+    let config_path = data_dir.path().join("sources.toml");
+    fs::write(&config_path, config.replace("ORIGIN", &static_site(pages)))
+        .expect("write source config");
+    let succeed = |args: &[&str]| {
+        let output = run_scout(data_dir.path(), args);
+        assert!(
+            output.status.success(),
+            "scout {args:?} failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
+    succeed(&["crawl", "--config", config_path.to_str().expect("path")]);
+    let snapshot = one_directory(&data_dir.path().join("corpora"));
+    let snapshot_id = snapshot.file_name().expect("snapshot ID").to_string_lossy();
+    write_index_profile(data_dir.path(), &snapshot_id);
+    succeed(&[
+        "index",
+        "build",
+        "--corpus",
+        &snapshot_id,
+        "--mode",
+        "hybrid",
+    ]);
+    let staging = one_directory(&data_dir.path().join("generations/.staging"));
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(staging.join("generation-manifest.json")).expect("read Generation manifest"),
+    )
+    .expect("parse Generation manifest");
+    succeed(&[
+        "index",
+        "activate",
+        "--generation",
+        manifest["generation_id"].as_str().expect("Generation ID"),
+    ]);
+    data_dir
+}
+
+#[test]
+fn source_filter_applies_before_the_candidate_cut() {
+    let data_dir = widget_generation("source-filter");
+    let address = free_address();
+    let _serve = ServeProcess::start(data_dir.path(), &address);
+    wait_for_health(&address);
+    let search = |mode: &str, source: Option<&str>| -> Vec<(String, Value)> {
+        let request = serde_json::to_vec(&json!({
+            "query": "widget calibration",
+            "mode": mode,
+            "limit": 100,
+            "source": source,
+        }))
+        .expect("serialize search request");
+        let (status, response) =
+            http_json(&address, "POST", "/v1/search", &request).expect("search response");
+        assert_eq!(status, 200, "{mode}: {response}");
+        response["results"]
+            .as_array()
+            .expect("search results")
+            .iter()
+            .map(|page| {
+                (
+                    page["source_id"].as_str().expect("source ID").to_owned(),
+                    page.clone(),
+                )
+            })
+            .collect()
+    };
+
+    for mode in ["keyword", "semantic", "hybrid"] {
+        let all = search(mode, None);
+        assert!(
+            all.iter().all(|(source, _)| source == "alpha"),
+            "the fixture needs the global {mode} candidates to be alpha Pages"
+        );
+        // Filtering to the Source that already filled the candidates changes nothing, scores
+        // included.
+        assert_eq!(search(mode, Some("alpha")), all, "{mode}");
+        let beta = search(mode, Some("beta"));
+        assert_eq!(beta.len(), 1, "{mode} search lost the beta Page");
+        assert_eq!(beta[0].0, "beta");
+        assert!(search(mode, Some("unknown")).is_empty(), "{mode}");
+    }
+}
