@@ -128,8 +128,8 @@ impl FrontierStore {
         // Same lock order as run completion (scheduler, then run), so a requeue either lands
         // before the run completes or sees it completed.
         tx.query_opt(
-            "SELECT crawl_run_id FROM scout_crawl_task_scheduler
-             WHERE crawl_run_id = $1 FOR UPDATE",
+            "UPDATE scout_crawl_task_scheduler SET unfinished_upper_bound = NULL
+             WHERE crawl_run_id = $1 RETURNING crawl_run_id",
             &[&run_id],
         )
         .map_err(|error| Error::storage(format!("lock crawl scheduler for requeue: {error}")))?;

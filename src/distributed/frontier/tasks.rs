@@ -181,13 +181,21 @@ impl FrontierStore {
             format!("scout.crawl-task.v1\0{run_id}\0{source_id}\0{normalized_url}").as_bytes(),
         );
         self.client
-            .execute(
-                "INSERT INTO scout_crawl_tasks(
-                     crawl_run_id, source_id, origin, normalized_url, schedule_key,
-                     max_task_attempts, idempotency_key
+            .query_opt(
+                "WITH added AS (
+                     INSERT INTO scout_crawl_tasks(
+                         crawl_run_id, source_id, origin, normalized_url, schedule_key,
+                         max_task_attempts, idempotency_key
+                     )
+                     VALUES ($1, $2, $3, $4, $5, $6, $7)
+                     ON CONFLICT (crawl_run_id, source_id, normalized_url) DO NOTHING
+                     RETURNING crawl_run_id
+                 ), recount AS (
+                     UPDATE scout_crawl_task_scheduler AS scheduler
+                     SET unfinished_upper_bound = NULL
+                     FROM added WHERE scheduler.crawl_run_id = added.crawl_run_id
                  )
-                 VALUES ($1, $2, $3, $4, $5, $6, $7)
-                 ON CONFLICT (crawl_run_id, source_id, normalized_url) DO NOTHING",
+                 SELECT crawl_run_id FROM added",
                 &[
                     &run_id,
                     &source_id,
@@ -198,7 +206,7 @@ impl FrontierStore {
                     &idempotency_key,
                 ],
             )
-            .map(|count| count > 0)
+            .map(|added| added.is_some())
             .map_err(|error| Error::database("enqueue crawl URL", &error))
     }
 

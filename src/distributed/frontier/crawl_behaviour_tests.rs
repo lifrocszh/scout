@@ -360,6 +360,26 @@ fn postgres_claim_reads_a_few_rows_of_a_large_frontier_in_rotation_order() {
         "https://b.example",
         "https://c.example",
     ];
+    // Hosts whose tasks all wait for a retry, or belong to a Source that met its quota, come up
+    // in every rotation.
+    for (key, source, due) in [
+        ("https://aa.example", "docs", false),
+        ("https://bb.example", "met", true),
+    ] {
+        store
+            .client
+            .execute(
+                "INSERT INTO scout_crawl_tasks(crawl_run_id, source_id, origin, schedule_key,
+                     normalized_url, max_task_attempts, idempotency_key, retry_at)
+                 SELECT $1, $3, $2, $2, $2 || '/' || page, 2,
+                        encode(sha256(($1 || $2 || page)::BYTEA), 'hex'),
+                        clock_timestamp() + CASE WHEN $4 THEN interval '-1 hour'
+                                                 ELSE interval '1 hour' END
+                 FROM generate_series(1, 7000) AS page",
+                &[&run.run_id, &key, &source, &due],
+            )
+            .unwrap();
+    }
     for (index, key) in keys.iter().enumerate() {
         // The lowest task IDs of each key are not claimable yet.
         store
@@ -380,12 +400,12 @@ fn postgres_claim_reads_a_few_rows_of_a_large_frontier_in_rotation_order() {
     // Two keys lie ahead of the cursor, then it wraps around past the last one.
     for (step, expected) in [0, 1, 2, 0, 1, 2, 0].into_iter().enumerate() {
         let lease_ms = 60_000_i64;
-        let excluded: &[String] = &[];
+        let excluded = ["met".to_owned()];
         let mut tx = store.client.transaction().unwrap();
         let plan = tx
             .query(
                 &format!("EXPLAIN (ANALYZE, TIMING OFF) {CLAIM_ONE_TASK}"),
-                &[&run.run_id, &"planner", &lease_ms, &excluded],
+                &[&run.run_id, &"planner", &lease_ms, &&excluded[..]],
             )
             .unwrap()
             .iter()
@@ -393,17 +413,115 @@ fn postgres_claim_reads_a_few_rows_of_a_large_frontier_in_rotation_order() {
             .collect::<Vec<_>>();
         tx.rollback().unwrap();
         let text = plan.join("\n");
-        assert!(!text.contains("Sort"), "claim {step} sorts:\n{text}");
         let rows = task_rows_read(&plan);
         assert!(
             (1.0..50.0).contains(&rows),
             "claim {step} read {rows} task rows:\n{text}"
         );
 
-        let task = store.claim_one(&run.run_id, "w", lease()).unwrap().unwrap();
+        let task = store
+            .claim_one_excluding(&run.run_id, "w", lease(), &excluded)
+            .unwrap()
+            .unwrap();
         assert_eq!(
             task.normalized_url,
             format!("{}/{}", keys[expected], 4 + step / keys.len())
         );
     }
+}
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+fn postgres_discoveries_count_the_frontier_only_near_the_cap() {
+    let (run, mut store) = TestRun::new("frontier-bound");
+    store
+        .ensure_run(&run.run_id, &sha256_hex(run.run_id.as_bytes()))
+        .unwrap();
+    for seed in 0..4 {
+        store
+            .enqueue_url(
+                &run.run_id,
+                "docs",
+                &format!("https://a.example/seed-{seed}"),
+                2,
+            )
+            .unwrap();
+    }
+    let mut page = 0;
+    // Completes one task that found `links` new URLs; returns how many were accepted.
+    let mut complete = |store: &mut FrontierStore, links: usize| {
+        let task = store.claim_one(&run.run_id, "w", lease()).unwrap().unwrap();
+        let discovered = (0..links)
+            .map(|_| {
+                page += 1;
+                DiscoveredTask {
+                    source_id: "docs".into(),
+                    normalized_url: format!("https://a.example/{page}"),
+                    schedule_key: "https://a.example".into(),
+                }
+            })
+            .collect::<Vec<_>>();
+        match store
+            .accept_task_result(
+                &task,
+                &sha256_hex(task.normalized_url.as_bytes()),
+                None,
+                "http_404",
+                &discovered,
+                0,
+                2,
+                8,
+            )
+            .unwrap()
+        {
+            CompletionAcceptance::Accepted {
+                accepted_discovered_count,
+                ..
+            } => accepted_discovered_count,
+            other => panic!("unexpected acceptance {other:?}"),
+        }
+    };
+    let bound = |store: &mut FrontierStore| -> Option<i64> {
+        store
+            .client
+            .query_one(
+                "SELECT unfinished_upper_bound FROM scout_crawl_task_scheduler
+                 WHERE crawl_run_id=$1",
+                &[&run.run_id],
+            )
+            .unwrap()
+            .get(0)
+    };
+
+    assert_eq!(bound(&mut store), None);
+    assert_eq!(complete(&mut store, 2), 2);
+    assert_eq!(bound(&mut store), Some(6), "four seeds and two pages");
+    // The completed tasks have left the frontier, but nothing had to count it.
+    assert_eq!(complete(&mut store, 1), 1);
+    assert_eq!(complete(&mut store, 1), 1);
+    assert_eq!(bound(&mut store), Some(8));
+    // 8 + 4 passes the cap of 8, so this one counts: 5 are left, and 3 more fit.
+    assert_eq!(complete(&mut store, 4), 3);
+    assert_eq!(bound(&mut store), Some(8));
+    assert_eq!(complete(&mut store, 3), 1, "the cap still holds");
+
+    // A requeued dead letter is unfinished again.
+    let task = store.claim_one(&run.run_id, "w", lease()).unwrap().unwrap();
+    store
+        .client
+        .execute(
+            "UPDATE scout_crawl_tasks SET status='failed', dead_lettered_at=clock_timestamp(),
+                 lease_owner=NULL, lease_deadline=NULL WHERE task_id=$1",
+            &[&task.task_id],
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .requeue_dead_letters(&run.run_id, &DeadLetterSelection::Tasks(vec![task.task_id]))
+            .unwrap()
+            .requeued_task_ids,
+        [task.task_id]
+    );
+    assert_eq!(bound(&mut store), None);
+    assert_eq!(complete(&mut store, 2), 1, "the requeued task counts");
 }

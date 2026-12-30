@@ -376,14 +376,25 @@ pub(super) fn enqueue_bounded_discoveries(
     if discovered.is_empty() {
         return Ok((0, initially_rejected, Vec::new()));
     }
-    let mut unfinished: i64 = tx
+    // Counting walks the whole frontier, so do it only when the cap may be in reach.
+    let known_bound: Option<i64> = tx
         .query_one(
-            "SELECT count(*) FROM scout_crawl_tasks
-         WHERE crawl_run_id = $1 AND status IN ('pending', 'leased')",
+            "SELECT unfinished_upper_bound FROM scout_crawl_task_scheduler WHERE crawl_run_id = $1",
             &[&run_id],
         )
-        .map_err(|error| Error::database("count capture frontier", &error))?
+        .map_err(|error| Error::database("read capture frontier bound", &error))?
         .get(0);
+    let mut unfinished = match known_bound {
+        Some(bound) if bound.saturating_add(discovered.len() as i64) <= max_frontier => bound,
+        _ => tx
+            .query_one(
+                "SELECT count(*) FROM scout_crawl_tasks
+                 WHERE crawl_run_id = $1 AND status IN ('pending', 'leased')",
+                &[&run_id],
+            )
+            .map_err(|error| Error::database("count capture frontier", &error))?
+            .get(0),
+    };
     let mut accepted_discovered_count = 0_i64;
     let mut rejected_discovered_count = initially_rejected;
     let mut persisted_discoveries = Vec::new();
@@ -411,6 +422,14 @@ pub(super) fn enqueue_bounded_discoveries(
             unfinished += 1;
             persisted_discoveries.push(discovery.normalized_url.clone());
         }
+    }
+    if known_bound != Some(unfinished) {
+        tx.execute(
+            "UPDATE scout_crawl_task_scheduler SET unfinished_upper_bound = $2
+             WHERE crawl_run_id = $1",
+            &[&run_id, &unfinished],
+        )
+        .map_err(|error| Error::database("record capture frontier bound", &error))?;
     }
 
     Ok((
