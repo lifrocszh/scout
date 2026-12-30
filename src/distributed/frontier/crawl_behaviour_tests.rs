@@ -96,7 +96,7 @@ impl TestRun {
 
 impl Drop for TestRun {
     fn drop(&mut self) {
-        if let Ok(mut client) = Client::connect(&self.database_url, NoTls) {
+        if let Ok(mut client) = Client::connect(&self.database_url, postgres::NoTls) {
             let _ = client.execute(
                 "DELETE FROM scout_crawl_runs WHERE crawl_run_id = $1",
                 &[&self.run_id],

@@ -132,11 +132,17 @@ saturated host).
 
 - **Symptoms.** Every coordinator RPC that needs the database waits; *Task claims and
   completions / sec* drops to zero; the frontier gauges stop changing (their sampler waits too).
-  The coordinator logs no error: it has no database timeouts. Workers log `worker.rpc_retried` with
-  `no answer from the coordinator` as their calls pass their deadline (5 s, or a third of the lease
-  if that is longer), drop a task once its lease is over (`worker.task_stale`) and wait for the next
-  one; they do not exit. When Postgres answers again, the leases whose deadline passed meanwhile are
-  dead: *Lease expirations* and *Stale results fenced* can jump (`renew_lease`, `complete_task`).
+  Workers log `worker.rpc_retried` with `no answer from the coordinator` as their calls pass their
+  deadline (5 s, or a third of the lease if that is longer), drop a task once its lease is over
+  (`worker.task_stale`) and wait for the next one; they do not exit. When Postgres answers again, the
+  leases whose deadline passed meanwhile are dead: *Lease expirations* and *Stale results fenced* can
+  jump (`renew_lease`, `complete_task`).
+- **Limits.** Postgres cancels a crawl statement after 30 s, for example one waiting for a lock that
+  another session holds, and the coordinator retries it (`coordinator.database_unavailable`, SQLSTATE
+  57014). It gives up a connection whose host has been silent on the network for about 30 s. A
+  process that is frozen while its host still answers TCP hits neither limit: calls wait until it
+  resumes. `statement_timeout`, `tcp_user_timeout` and `keepalives_idle` in `SCOUT_DATABASE_URL`
+  override the defaults.
 - **Diagnosis.** `docker compose ps` shows Postgres `Paused` or unhealthy;
   `docker compose exec postgres pg_isready` hangs.
 - **Action.** Fix Postgres; the crawl continues on its own. Lease deadlines use Postgres's clock,

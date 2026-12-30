@@ -92,7 +92,7 @@ impl ResultPool {
         for _ in 0..lanes {
             let (sender, receiver) = mpsc::channel(QUEUE_PER_LANE);
             senders.push(sender);
-            workers.push((receiver, FrontierStore::connect(database_url)?));
+            workers.push((receiver, FrontierStore::connect_bounded(database_url)?));
         }
         Ok((
             Self {

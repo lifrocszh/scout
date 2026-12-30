@@ -38,7 +38,7 @@ impl FrontierPool {
         let mut available = Vec::with_capacity(lanes);
         for _ in 0..lanes {
             // Keep the caller's PostgreSQL connection parameters, including application_name.
-            available.push(FrontierStore::connect(database_url)?);
+            available.push(FrontierStore::connect_bounded(database_url)?);
         }
         metrics::DB_POOL_CONNECTIONS.set(&[], lanes as f64);
         Ok(Self {

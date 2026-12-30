@@ -4,11 +4,12 @@
 //! `ScheduleAdjustment` later without giving recommendation data direct access
 //! to crawl request limits, robots rules, or the task frontier.
 
+use super::connection::Connector;
 use crate::crawl::Config;
 use crate::error::Error;
 use crate::storage::sha256_hex;
 use chrono::{DateTime, Duration, Utc};
-use postgres::{Client, NoTls, Transaction};
+use postgres::{Client, Transaction};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -213,8 +214,11 @@ struct StoredPolicy {
 
 impl RecrawlPolicyStore {
     pub(crate) fn connect(database_url: &str) -> Result<Self, Error> {
-        let client = Client::connect(database_url, NoTls)
-            .map_err(|error| Error::database("connect recrawl policy PostgreSQL", &error))?;
+        let context = "connect recrawl policy PostgreSQL";
+        let client = Connector::new(database_url)
+            .map_err(|error| Error::database(context, &error))?
+            .bounded_statements()
+            .connect(context)?;
         Ok(Self { client })
     }
 

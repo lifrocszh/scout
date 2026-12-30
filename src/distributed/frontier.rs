@@ -1,10 +1,8 @@
+use super::connection::Connector;
 use crate::error::Error;
 use crate::storage::sha256_hex;
-use postgres::{Client, Config, NoTls};
+use postgres::Client;
 use std::time::Duration;
-
-/// Bounds a connection attempt unless the database URL sets its own `connect_timeout`.
-const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 
 const MIGRATION_V1: &str = include_str!("../../migrations/0001_durable_crawl_frontier.sql");
 const MIGRATION_V2: &str = include_str!("../../migrations/0002_shared_request_policy.sql");
@@ -288,7 +286,7 @@ pub(crate) enum RobotsDecision {
 
 pub(crate) struct FrontierStore {
     client: Client,
-    database: Config,
+    connector: Connector,
 }
 
 /// Lock and revalidate the full durable lease identity inside a caller's transaction.
@@ -367,26 +365,28 @@ mod throttle;
 
 impl FrontierStore {
     pub(crate) fn connect(database_url: &str) -> Result<Self, Error> {
-        let context = "connect coordinator PostgreSQL";
-        let mut database = database_url
-            .parse::<Config>()
-            .map_err(|error| Error::database(context, &error))?;
-        if database.get_connect_timeout().is_none() {
-            database.connect_timeout(DEFAULT_CONNECT_TIMEOUT);
-        }
-        let client = database
-            .connect(NoTls)
-            .map_err(|error| Error::database(context, &error))?;
-        Ok(Self { client, database })
+        Self::open(Self::connector(database_url)?)
+    }
+
+    /// Connect for the calls of a running crawl, which must fail rather than wait forever.
+    pub(crate) fn connect_bounded(database_url: &str) -> Result<Self, Error> {
+        Self::open(Self::connector(database_url)?.bounded_statements())
+    }
+
+    fn connector(database_url: &str) -> Result<Connector, Error> {
+        Connector::new(database_url)
+            .map_err(|error| Error::database("connect coordinator PostgreSQL", &error))
+    }
+
+    fn open(connector: Connector) -> Result<Self, Error> {
+        let client = connector.connect("connect coordinator PostgreSQL")?;
+        Ok(Self { client, connector })
     }
 
     /// Replace a connection that an earlier operation found closed.
     pub(crate) fn reconnect_if_closed(&mut self) -> Result<(), Error> {
         if self.client.is_closed() {
-            self.client = self
-                .database
-                .connect(NoTls)
-                .map_err(|error| Error::database("reconnect coordinator PostgreSQL", &error))?;
+            self.client = self.connector.connect("reconnect coordinator PostgreSQL")?;
         }
         Ok(())
     }

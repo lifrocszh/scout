@@ -1,3 +1,4 @@
+mod connection;
 mod coordinator;
 pub(crate) mod event_batch;
 pub(crate) mod events;

@@ -59,7 +59,7 @@ impl SitemapRun {
 
 impl Drop for SitemapRun {
     fn drop(&mut self) {
-        if let Ok(mut client) = Client::connect(&self.database_url, NoTls) {
+        if let Ok(mut client) = Client::connect(&self.database_url, postgres::NoTls) {
             let _ = client.execute(
                 "DELETE FROM scout_crawl_runs WHERE crawl_run_id=$1",
                 &[&self.run_id],
@@ -371,7 +371,7 @@ fn postgres_sitemap_lease_expiry_during_enqueue_rolls_back_discoveries() {
     );
     let prefix_url = "https://example.invalid/rollback-prefix";
     let blocked_url = "https://example.invalid/blocked-insert";
-    let mut blocking_client = Client::connect(&run.database_url, NoTls).unwrap();
+    let mut blocking_client = Client::connect(&run.database_url, postgres::NoTls).unwrap();
     let mut blocking_transaction = blocking_client.transaction().unwrap();
     blocking_transaction.execute(
         "INSERT INTO scout_crawl_tasks(crawl_run_id,source_id,origin,normalized_url,schedule_key,max_task_attempts,idempotency_key) VALUES($1,'docs','https://example.invalid',$2,'https://example.invalid',4,$3)",
