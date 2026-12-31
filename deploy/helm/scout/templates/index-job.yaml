@@ -1,6 +1,5 @@
 {{- define "scout.indexJobSpec" }}
   backoffLimit: 2
-  activeDeadlineSeconds: {{ .Values.index.activeDeadlineSeconds }}
   template:
     metadata:
       labels:
@@ -33,10 +32,11 @@
             - -c
             - |
               # Materializing needs the crawl log to end with crawl.concurrency, which the
-              # coordinator writes as it stops after crawl.completed.
+              # coordinator writes as it stops after crawl.completed. A crawl may take hours, so the
+              # time limit is on the step alone, not on the Job.
               log="/data/logs/$SCOUT_CRAWL_RUN_ID.jsonl"
               until tail -n 1 "$log" 2>/dev/null | grep -q '"event":"crawl.concurrency"'; do sleep 2; done
-              exec bash /etc/scout/stack.sh index
+              exec timeout {{ int .Values.index.activeDeadlineSeconds }} bash /etc/scout/stack.sh index
           env:
             {{- if .Values.kafka.enabled }}
             # Publishes the sealed snapshot to the outbox (the run's last event), which the Kafka

@@ -40,4 +40,23 @@ done
   fail "a changed sources.toml does not change the index Job's name"
 pass "every setting of the index Job is in its name"
 
+# The time limit is for the index step; a crawl may take longer than that. This runs the rendered
+# command on local paths, with a limit of 2 seconds.
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+mkdir -p "$work/data/logs" "$work/scout"
+render index-job.yaml --set index.activeDeadlineSeconds=2 |
+  sed -n '/^ *- |$/,/^ *env:$/p' | sed "1d;\$d;s|/data/|$work/data/|;s|/etc/scout/|$work/scout/|" >"$work/command"
+grep -q 'stack.sh index' "$work/command" || fail "could not find the index Job's command"
+! grep -q activeDeadlineSeconds <<<"$job" || fail "the index Job has a deadline that includes waiting for the crawl"
+echo "touch $work/indexed" >"$work/scout/stack.sh"
+(sleep 4; echo '{"event":"crawl.concurrency"}' >"$work/data/logs/run-a.jsonl") &
+SCOUT_CRAWL_RUN_ID=run-a timeout 20 bash "$work/command" || fail "the index Job fails after a crawl longer than its limit"
+[ -e "$work/indexed" ] || fail "the index Job ends without running the index step"
+echo "sleep 15" >"$work/scout/stack.sh"
+started=$SECONDS
+if SCOUT_CRAWL_RUN_ID=run-a bash "$work/command"; then fail "an index step over the limit passes"; fi
+[ $((SECONDS - started)) -lt 10 ] || fail "an index step over the limit is not stopped"
+pass "the index Job's time limit starts when the crawl has finished"
+
 echo "helm-chart: PASS"

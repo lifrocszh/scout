@@ -114,6 +114,7 @@ serve:
 index:
   enabled: true
   mode: keyword-only
+  # Time limit of one attempt at the step, 0 for none. Waiting for the crawl does not count.
   activeDeadlineSeconds: 1800
   resources:
     requests: {cpu: 100m, memory: 256Mi}
