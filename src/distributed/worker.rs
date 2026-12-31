@@ -122,6 +122,28 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
+/// Why a request has no usable response. An error that is passed on with `?` counts as `Worker`.
+enum RequestError {
+    /// The origin could not be reached or its answer is no use.
+    Origin(Error),
+    /// The permit was late, refused or lost, which says nothing about the origin.
+    Worker(Error),
+}
+
+impl From<Error> for RequestError {
+    fn from(error: Error) -> Self {
+        Self::Worker(error)
+    }
+}
+
+impl From<RequestError> for Error {
+    fn from(error: RequestError) -> Self {
+        match error {
+            RequestError::Origin(error) | RequestError::Worker(error) => error,
+        }
+    }
+}
+
 struct RobotsResult {
     allowed: bool,
     sitemaps: Vec<String>,
@@ -702,6 +724,7 @@ async fn process_task(ctx: &WorkerContext, lease: &proto::Lease) -> Result<TaskR
                 .min(ctx.config.max_extraction_bytes),
         )
         .await
+        .map_err(Error::from)
         {
             Ok(response) => response,
             Err(error) if error.code == "safety_cap" => {
@@ -899,7 +922,7 @@ async fn request(
     value: &str,
     request_kind: &str,
     body_limit: usize,
-) -> Result<HttpResponse, Error> {
+) -> Result<HttpResponse, RequestError> {
     for attempt in 1..=ctx.config.max_attempts {
         let request_id = new_run_id();
         let permit_id = {
@@ -923,9 +946,7 @@ async fn request(
                     .map_err(|error| Error::storage(format!("acquire request permit: {error}")))?;
             drop(rpc_measurement);
             if response.protocol_version != PROTOCOL_VERSION {
-                return Err(Error::invalid(
-                    "coordinator protocol changed during request",
-                ));
+                return Err(Error::invalid("coordinator protocol changed during request").into());
             }
             match proto::acquire_request_permit_response::Decision::try_from(response.decision) {
                 Ok(proto::acquire_request_permit_response::Decision::Acquired) => {
@@ -939,26 +960,28 @@ async fn request(
                     {
                         // Clocks must be synchronized across hosts. Never start HTTP on a delayed grant.
                         let _ = release_permit(ctx, response.permit_id, "late_grant").await;
-                        return Err(Error::fetch(
+                        return Err(Error::storage(
                             "request permit arrived too late to safely start HTTP",
-                        ));
+                        )
+                        .into());
                     }
                     response.permit_id
                 }
                 Ok(proto::acquire_request_permit_response::Decision::Waiting) => {
-                    return Err(Error::storage(
-                        "coordinator returned a polling permit response",
-                    ));
+                    return Err(
+                        Error::storage("coordinator returned a polling permit response").into(),
+                    );
                 }
                 Ok(proto::acquire_request_permit_response::Decision::AlreadyCompleted) => {
                     return Err(Error::safety(
                         "request permit already completed; do not repeat HTTP",
-                    ));
+                    )
+                    .into());
                 }
                 Err(_) => {
-                    return Err(Error::storage(
-                        "coordinator returned unknown permit decision",
-                    ));
+                    return Err(
+                        Error::storage("coordinator returned unknown permit decision").into(),
+                    );
                 }
             }
         };
@@ -984,9 +1007,9 @@ async fn request(
                 measurement.finish("transport_error", 0);
                 release_permit(ctx, permit_id, "transport_error").await?;
                 if attempt == ctx.config.max_attempts {
-                    return Err(Error::fetch(format!(
+                    return Err(RequestError::Origin(Error::fetch(format!(
                         "GET {value} exhausted retries: {error}"
-                    )));
+                    ))));
                 }
                 tokio::time::sleep(Duration::from_millis(retry_delay_ms(attempt, &ctx.config)))
                     .await;
@@ -1017,7 +1040,9 @@ async fn request(
             count_page("body_error");
             measurement.finish("body_limit", 0);
             release_permit(ctx, permit_id, "body_limit").await?;
-            return Err(Error::safety("response body exceeded configured limit"));
+            return Err(RequestError::Origin(Error::safety(
+                "response body exceeded configured limit",
+            )));
         }
         let body = match read_limited(response, body_limit).await {
             Ok(body) => body,
@@ -1025,7 +1050,7 @@ async fn request(
                 count_page("body_error");
                 measurement.finish("body_read_error", 0);
                 release_permit(ctx, permit_id, "body_read_error").await?;
-                return Err(error);
+                return Err(RequestError::Origin(error));
             }
         };
         let outcome = if status < 400 {
@@ -1051,10 +1076,10 @@ async fn request(
             continue;
         }
         if retryable_status_code(status) {
-            return Err(Error::fetch(format!(
+            return Err(RequestError::Origin(Error::fetch(format!(
                 "GET {value} exhausted {} attempts with HTTP {status}",
                 ctx.config.max_attempts
-            )));
+            ))));
         }
         return Ok(HttpResponse {
             status,
@@ -1063,7 +1088,7 @@ async fn request(
             body,
         });
     }
-    Err(Error::safety("request attempt loop exhausted"))
+    Err(Error::safety("request attempt loop exhausted").into())
 }
 
 async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
@@ -1163,7 +1188,10 @@ async fn ensure_robots(
                     let response = request(ctx, lease, &current, "robots", 512 * 1024).await;
                     let response = match response {
                         Ok(response) => response,
-                        Err(_) => break,
+                        Err(RequestError::Origin(_)) => break,
+                        // Only the origin itself may close the origin to every worker. The
+                        // refresh claim expires, and the retried task makes a new one.
+                        Err(RequestError::Worker(error)) => return Err(error),
                     };
                     if (400..500).contains(&response.status) {
                         result = Some((RobotsPolicy::default(), sha256_hex(&[])));
@@ -1223,7 +1251,7 @@ async fn ensure_robots(
                             Error::storage(format!("commit shared robots policy: {error}"))
                         })?;
                     if !committed.success {
-                        return Err(Error::safety("robots refresh lease expired"));
+                        return Err(Error::storage("robots refresh lease expired"));
                     }
                 } else {
                     let _ = ctx

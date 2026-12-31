@@ -2400,3 +2400,68 @@ fn durable_events_follow_commit_race_crash_replay_and_snapshot_publication() {
         }
     }
 }
+
+/// Change the first `kind` permit of `run` that reaches `status`, as `change` (PL/pgSQL) says.
+fn change_first_permit(run: &mut Run, kind: &str, status: &str, change: &str) {
+    let name = format!("fault_permit_{}", &run.id["run-".len()..][..8]);
+    run.database
+        .batch_execute(&format!(
+            "CREATE SEQUENCE {name};
+             CREATE FUNCTION {name}() RETURNS trigger LANGUAGE plpgsql AS $$
+             BEGIN
+                 IF nextval('{name}') = 1 THEN {change} END IF;
+                 RETURN NEW;
+             END $$;
+             CREATE TRIGGER {name} BEFORE UPDATE ON scout_crawl_request_permits FOR EACH ROW
+                 WHEN (NEW.crawl_run_id = '{}' AND NEW.request_kind = '{kind}'
+                       AND NEW.status = '{status}' AND OLD.status <> '{status}')
+                 EXECUTE FUNCTION {name}();",
+            run.id
+        ))
+        .unwrap();
+}
+
+fn drop_permit_change(run: &mut Run) {
+    let name = format!("fault_permit_{}", &run.id["run-".len()..][..8]);
+    run.database
+        .batch_execute(&format!(
+            "DROP FUNCTION {name} CASCADE; DROP SEQUENCE {name};"
+        ))
+        .unwrap();
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn late_robots_permit_retries_the_task_and_does_not_deny_the_origin() {
+    let fixture = Fixture::with_sitemaps("none");
+    let paths: &[&str] = &["/one", "/two", "/three"];
+    let mut run = Run::new(&fixture, &[("docs", paths)], 20, 0, 50, 20);
+    let _coordinator = run.coordinator("late");
+    // What a worker sees whose clock is ahead: too little of the permit is left to start HTTP.
+    change_first_permit(
+        &mut run,
+        "robots",
+        "active",
+        "NEW.expires_at := clock_timestamp() + interval '500 milliseconds';",
+    );
+    run.finish_workers(&mut [run.worker("steady-worker", None)]);
+    drop_permit_change(&mut run);
+
+    let failed: Vec<_> = run
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == "worker.task_failed")
+        .collect();
+    assert_eq!(
+        run.count(
+            "scout_crawl_task_results",
+            "rejection_reason = 'robots_denied'"
+        ),
+        0
+    );
+    assert_eq!(failed.len(), 1, "{failed:?}");
+    assert_eq!(
+        run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL"),
+        paths.len() as i64
+    );
+}
