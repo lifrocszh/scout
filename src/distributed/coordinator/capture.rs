@@ -1,6 +1,8 @@
 use super::proto;
 use super::{AcceptedCapture, AcceptedCaptureRecord, ClaimedTask, DiscoveredTask, FrontierStore};
-use super::{MAX_BODY_TRANSFER_BYTES, MAX_URL_BYTES, owner_for, schedule_key, to_status};
+use super::{
+    MAX_BODY_TRANSFER_BYTES, MAX_TASK_URL_BYTES, MAX_URL_BYTES, owner_for, schedule_key, to_status,
+};
 use crate::corpus::capture_selection_key;
 use crate::crawl::spool::CaptureSpool;
 use crate::crawl::{Capture, Config};
@@ -199,7 +201,7 @@ pub(super) fn eligible_discoveries(
     let mut accepted = Vec::new();
     let mut rejected = 0;
     for value in values {
-        if value.len() > MAX_URL_BYTES || discovered.len() >= max_frontier {
+        if value.len() > MAX_TASK_URL_BYTES || discovered.len() >= max_frontier {
             rejected += 1;
             continue;
         }

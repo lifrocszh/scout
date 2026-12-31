@@ -6,7 +6,10 @@ use super::frontier::{
 use super::proto;
 use super::protocol::{check_protocol, safe_event_url, validate_identity};
 use super::recrawl_policy::RecrawlPolicyStore;
-use super::{MAX_BODY_TRANSFER_BYTES, MAX_RPC_MESSAGE_BYTES, MAX_URL_BYTES, PROTOCOL_VERSION};
+use super::{
+    MAX_BODY_TRANSFER_BYTES, MAX_RPC_MESSAGE_BYTES, MAX_TASK_URL_BYTES, MAX_URL_BYTES,
+    PROTOCOL_VERSION,
+};
 use crate::app::report_error;
 use crate::cli::{Cli, Operation};
 use crate::crawl::spool::CaptureSpool;
@@ -274,6 +277,16 @@ fn coordinator_main(
     {
         return Err(Error::invalid(format!(
             "distributed body and extraction limits must not exceed {MAX_BODY_TRANSFER_BYTES} bytes"
+        )));
+    }
+    if config
+        .sources
+        .iter()
+        .flat_map(|source| &source.seeds)
+        .any(|seed| seed.len() > MAX_TASK_URL_BYTES)
+    {
+        return Err(Error::invalid(format!(
+            "a distributed crawl accepts seeds of at most {MAX_TASK_URL_BYTES} bytes"
         )));
     }
     let database_url = std::env::var("SCOUT_DATABASE_URL")

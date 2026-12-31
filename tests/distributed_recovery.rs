@@ -200,6 +200,18 @@ impl Fixture {
                                     "deterministic oversized prose ".repeat(300_000)
                                 ),
                             ),
+                            // Hex digits do not compress, so this does not fit an index entry.
+                            "/long-link" => (
+                                "200 OK",
+                                "text/html",
+                                "",
+                                format!(
+                                    "<html><title>Long link</title><body><main><p>Deterministic page with one signed link and one ordinary link.</p><a href='/signed?token={}'>Signed</a><a href='/one'>One</a></main></body></html>",
+                                    (0..100)
+                                        .map(|index| format!("{:x}", Sha256::digest([index])))
+                                        .collect::<String>()
+                                ),
+                            ),
                             "/missing" => ("404 Not Found", "text/plain", "", "missing".into()),
                             _ => (
                                 "200 OK",
@@ -1288,6 +1300,32 @@ fn worker_keeps_its_finished_capture_through_a_coordinator_restart() {
     run.evidence(
         "worker_rides_out_restart",
         serde_json::json!({"run_id": run.id, "captures": paths.len(), "slow_page_fetches": 1}),
+    );
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn link_too_long_for_the_frontier_is_rejected_not_fatal() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/long-link"])], 20, 0, 50, 20);
+    fs::write(
+        run.dir.join("sources.toml"),
+        fs::read_to_string(run.dir.join("sources.toml"))
+            .unwrap()
+            .replace("= 2048\n", "= 65536\n"),
+    )
+    .unwrap();
+    let _coordinator = run.coordinator("long-link");
+    run.finish_workers(&mut [run.worker("steady-worker", None)]);
+    wait(|| run.stop_reason().is_some(), "run completion");
+    assert_eq!(run.stop_reason().as_deref(), Some("frontier_exhausted"));
+    assert_eq!(run.count("scout_crawl_tasks", "status='succeeded'"), 2);
+    assert_eq!(
+        run.count(
+            "scout_crawl_task_results",
+            "accepted_discovered_count=1 AND rejected_discovered_count=1"
+        ),
+        1
     );
 }
 
