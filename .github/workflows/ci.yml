@@ -281,6 +281,7 @@ jobs:
           echo "$(go env GOPATH)/bin" >>"$GITHUB_PATH"
       - run: helm version --short
       - run: make helm-lint
+      - run: scripts/ci/helm-chart.sh
 
   # Manual only: macOS runners can queue for a long time, and this guards a small
   # cfg(target_os = "macos") branch in src/generation/embeddings.rs.
