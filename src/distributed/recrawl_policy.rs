@@ -370,6 +370,7 @@ impl RecrawlPolicyStore {
         let mut tx = self.client.transaction().map_err(|error| {
             Error::storage(format!("begin Source policy configuration: {error}"))
         })?;
+        lock_source_policy(&mut tx, source_id)?;
         let previous = tx
             .query_opt(
                 "SELECT scope_sha256,policy_version,current_interval_hours::float8,enabled,
@@ -377,7 +378,7 @@ impl RecrawlPolicyStore {
                     maximum_interval_hours::float8,max_routine_interval_decrease_fraction::float8
              FROM scout_source_recrawl_policy AS policy
              LEFT JOIN scout_crawl_runs AS run ON run.crawl_run_id=policy.claimed_run_id
-             WHERE source_id=$1 FOR UPDATE OF policy",
+             WHERE source_id=$1",
                 &[&source_id],
             )
             .map_err(|error| Error::storage(format!("read prior Source policy: {error}")))?;
@@ -570,6 +571,7 @@ impl RecrawlPolicyStore {
         let mut due = HashSet::new();
         for source in &config.sources {
             let expected_scope = source_scope_sha256(source)?;
+            lock_source_policy(&mut tx, &source.source_id)?;
             let row = tx
                 .query_opt(
                     "SELECT policy.scope_sha256, policy.enabled,
@@ -580,7 +582,7 @@ impl RecrawlPolicyStore {
                      FROM scout_source_recrawl_policy AS policy
                      LEFT JOIN scout_crawl_runs AS run
                        ON run.crawl_run_id=policy.claimed_run_id
-                     WHERE policy.source_id=$1 FOR UPDATE OF policy",
+                     WHERE policy.source_id=$1",
                     &[&source.source_id],
                 )
                 .map_err(|error| Error::storage(format!("read scheduled Source policy: {error}")))?
@@ -1831,6 +1833,18 @@ fn scope_policy_version(
     format!("sha256:{}", sha256_hex(material.as_bytes()))
 }
 
+/// Lock a Source's policy before reading it together with the run that claims it. A joined
+/// `FOR UPDATE` that had to wait returns the new policy next to the run as it was before the
+/// wait, so a claim committed meanwhile looks like one by a run that does not exist.
+fn lock_source_policy(tx: &mut Transaction<'_>, source_id: &str) -> Result<(), Error> {
+    tx.execute(
+        "SELECT 1 FROM scout_source_recrawl_policy WHERE source_id=$1 FOR UPDATE",
+        &[&source_id],
+    )
+    .map(|_| ())
+    .map_err(|error| Error::storage(format!("lock Source policy: {error}")))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1905,5 +1919,124 @@ mod tests {
                 &[&run_id],
             )
             .unwrap();
+    }
+
+    #[test]
+    #[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+    fn postgres_source_claimed_while_its_policy_was_locked_stays_claimed() {
+        let database_url = std::env::var("SCOUT_TEST_DATABASE_URL")
+            .expect("set SCOUT_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut frontier = FrontierStore::connect(&database_url).unwrap();
+        frontier.apply_migrations().unwrap();
+        let (first_run, second_run) = (new_run_id(), new_run_id());
+        let source_id = format!("contended-{}", &first_run["run-".len()..][..12]);
+        let mut config = crate::crawl::load_config(std::path::Path::new(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/data/configs/sources-2k.toml"
+        )))
+        .unwrap();
+        config.sources.truncate(1);
+        config.sources[0].source_id = source_id.clone();
+        let scope = source_scope_sha256(&config.sources[0]).unwrap();
+        let mut owner = Client::connect(&database_url, postgres::NoTls).unwrap();
+        let was_enabled: bool = owner
+            .query_one("SELECT enabled FROM scout_recrawl_control", &[])
+            .unwrap()
+            .get(0);
+        owner
+            .execute("UPDATE scout_recrawl_control SET enabled=TRUE", &[])
+            .unwrap();
+        owner
+            .execute(
+                "INSERT INTO scout_source_recrawl_policy(source_id, scope_sha256, policy_version,
+                     current_interval_hours, minimum_interval_hours, maximum_interval_hours,
+                     enabled, updated_by)
+                 VALUES ($1, $2, 'v1', 24, 1, 48, TRUE, 'test')",
+                &[&source_id, &scope],
+            )
+            .unwrap();
+
+        // The first coordinator has not committed its claim when the others read the policy.
+        let mut claim = owner.transaction().unwrap();
+        claim
+            .execute(
+                "INSERT INTO scout_crawl_runs(crawl_run_id, config_digest) VALUES ($1, $2)",
+                &[&first_run, &config.digest],
+            )
+            .unwrap();
+        claim
+            .execute(
+                "UPDATE scout_source_recrawl_policy
+                 SET claimed_run_id=$2, claimed_at=clock_timestamp() WHERE source_id=$1",
+                &[&source_id, &first_run],
+            )
+            .unwrap();
+        let (reserved, configured) = std::thread::scope(|scope| {
+            let reserve = scope.spawn(|| {
+                RecrawlPolicyStore::connect(&database_url)
+                    .unwrap()
+                    .reserve_due_sources(&config, &second_run, &config.digest, Utc::now())
+            });
+            let configure = scope.spawn(|| {
+                let policy = SourcePolicyConfig {
+                    policy_version: "v2".into(),
+                    current_interval_hours: 12.0,
+                    minimum_interval_hours: 1.0,
+                    maximum_interval_hours: 48.0,
+                    max_routine_interval_decrease_fraction: 0.5,
+                    enabled: true,
+                };
+                RecrawlPolicyStore::connect(&database_url)
+                    .unwrap()
+                    .configure_source(&config, &source_id, &policy, "test", "test")
+            });
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+            // Inside a transaction this view would keep its first answer.
+            let mut observer = Client::connect(&database_url, postgres::NoTls).unwrap();
+            while observer
+                .query_one(
+                    "SELECT count(*) FROM pg_stat_activity
+                     WHERE wait_event_type='Lock' AND datname=current_database()
+                       AND query LIKE '%scout_source_recrawl_policy%'",
+                    &[],
+                )
+                .unwrap()
+                .get::<_, i64>(0)
+                < 2
+            {
+                assert!(std::time::Instant::now() < deadline, "nobody waited");
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+            claim.commit().unwrap();
+            (reserve.join().unwrap(), configure.join().unwrap())
+        });
+        let claimed_by: Option<String> = owner
+            .query_one(
+                "SELECT claimed_run_id FROM scout_source_recrawl_policy WHERE source_id=$1",
+                &[&source_id],
+            )
+            .unwrap()
+            .get(0);
+        owner
+            .execute(
+                "UPDATE scout_recrawl_control SET enabled=$1",
+                &[&was_enabled],
+            )
+            .unwrap();
+        owner
+            .execute(
+                "DELETE FROM scout_source_recrawl_policy WHERE source_id=$1",
+                &[&source_id],
+            )
+            .unwrap();
+        owner
+            .execute(
+                "DELETE FROM scout_crawl_runs WHERE crawl_run_id = ANY($1)",
+                &[&vec![first_run.clone(), second_run]],
+            )
+            .unwrap();
+        assert_eq!(reserved.unwrap(), HashSet::new());
+        assert_eq!(configured.unwrap_err().code, "not_ready");
+        assert_eq!(claimed_by, Some(first_run));
     }
 }
