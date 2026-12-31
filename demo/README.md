@@ -2,8 +2,8 @@
 
 A single-page localhost demo for the Scout search engine: pick a crawl config, watch a crawl
 run, choose a snapshot, build a keyword index, activate + verify it, start `scout serve`, run
-searches, and inspect the active Generation — all against a prebuilt corpus that ships with the
-repo.
+searches, and inspect the active Generation. It needs a data directory with an active Generation to
+start from; the repo does not contain one.
 
 ## Architecture
 
@@ -13,7 +13,7 @@ repo.
   The browser never talks to `scout` directly.
 - Read-only proxying: `/api/generation`, `/api/readyz`, and `/api/search` forward to the running
   `scout serve` and return its response body verbatim.
-- Prebuilt data (`paths.prebuilt_data_dir`, typically `data/real-model-10k-fast-v1`) is never
+- Prebuilt data (`paths.prebuilt_data_dir`, the directory given with `--data-dir`) is never
   written by the demo: no corpus, index, or Generation artifact is ever created or modified there.
   The single exception is outside the data model: `scout` itself appends its own operational event
   logs under `<prebuilt>/logs/`, and `scout serve` started with root `prebuilt` does the same. That
@@ -31,8 +31,11 @@ repo.
 
 ## Run
 
+First make a data directory. The [quick start without Docker](../README.md#quick-start) leaves one in
+`/tmp/scout-demo`, with 64 synthetic pages.
+
 ```sh
-python3 demo/server.py --data-dir data/real-model-10k-fast-v1 --bind 127.0.0.1:8765
+python3 demo/server.py --data-dir /tmp/scout-demo --bind 127.0.0.1:8765
 ```
 
 Then open <http://127.0.0.1:8765>.
@@ -41,9 +44,9 @@ Then open <http://127.0.0.1:8765>.
 
 1. In **Serve**, choose root `prebuilt`, port `8788`, click **start serve**. Wait for the badge to
    read `running` and `ready: yes`.
-2. The **Generation** panel shows the active Generation: 10,002 pages, 149,150 passages, badge
+2. The **Generation** panel shows the active Generation: its page and passage counts and the badge
    `keyword only`.
-3. In **Search**, type `ownership and borrowing`, leave `mode` on **keyword**, submit.
+3. In **Search**, type `remove items from a vector`, leave `mode` on **keyword**, submit.
    Results render with rank, title link, source, score, heading path, and snippet — plus the
    `generation_id` and `mode` that served them.
 

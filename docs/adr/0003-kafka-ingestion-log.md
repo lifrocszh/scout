@@ -103,7 +103,7 @@ workers --gRPC--> coordinator --1 tx--> Postgres (result + outbox event)
   same snapshot ID as the live crawl (tested in `tests/kafka_log.rs` and in the Compose `kafka`
   profile).
 - Snapshot parity is the contract: same snapshot ID, which is a digest over the config digest and
-  every Page, Alias and Passage record. The replica's Crawl Manifest differs in timestamps and in
+  every Page and Passage record (not over Aliases). The replica's Crawl Manifest differs in timestamps and in
   rejected/failed counts, which the log does not carry; neither is part of the snapshot identity.
 - Lag is visible: `scout_kafka_relay_pending_events` (outbox events not yet in Kafka) and
   `scout_kafka_consumer_lag_records` (high watermark minus the reducer's next offset), with

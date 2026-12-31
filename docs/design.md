@@ -111,7 +111,7 @@ worker -> coordinator -> one Postgres tx (result + outbox event)      authority,
 - **Parity is checked, not assumed.** The reducer seals a snapshot with the same materializer once
   the run's `crawl_completed` and every capture before it are applied, and compares it with the
   live `corpus_snapshot_published` event: the snapshot ID is a digest over the config and every
-  Page, Alias and Passage record, so equal IDs mean equal content.
+  Page and Passage record, so equal IDs mean equal content (Aliases are not part of it).
   [`tests/kafka_log.rs`](../tests/kafka_log.rs) crashes the relay and the reducer once each and
   still gets the live snapshot from Kafka alone, with the site switched off.
 - **Lag, not backpressure on the crawl.** A slow reducer grows `scout_kafka_consumer_lag_records`;
