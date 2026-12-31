@@ -9,6 +9,10 @@ use crate::url::{normalize_url, origin_key};
 use ::url::Url;
 use std::time::Duration;
 
+pub(super) const HAS_UNFINISHED_TASK: &str = "SELECT EXISTS (
+    SELECT 1 FROM scout_crawl_tasks
+    WHERE crawl_run_id = $1 AND status IN ('pending', 'leased'))";
+
 impl FrontierStore {
     pub(crate) fn live_leased_task_count_excluding(
         &mut self,
@@ -442,23 +446,13 @@ impl FrontierStore {
         Ok(counts)
     }
 
-    pub(crate) fn unfinished_task_count_excluding(
-        &mut self,
-        run_id: &str,
-        excluded: &[String],
-    ) -> Result<usize, Error> {
-        let count: i64 = self
-            .client
-            .query_one(
-                "SELECT count(*) FROM scout_crawl_tasks
-                 WHERE crawl_run_id = $1 AND (status = 'leased'
-                    OR (status = 'pending' AND NOT (source_id = ANY($2))))",
-                &[&run_id, &excluded],
-            )
-            .map_err(|error| Error::database("count unfinished crawl tasks", &error))?
-            .get(0);
-        usize::try_from(count)
-            .map_err(|_| Error::storage("unfinished crawl task count does not fit memory"))
+    /// Whether any task is still pending or leased. The dispatcher asks on every pass, so this
+    /// must not count the frontier.
+    pub(crate) fn has_unfinished_tasks(&mut self, run_id: &str) -> Result<bool, Error> {
+        self.client
+            .query_one(HAS_UNFINISHED_TASK, &[&run_id])
+            .map(|row| row.get(0))
+            .map_err(|error| Error::database("check unfinished crawl tasks", &error))
     }
 
     pub(crate) fn unfinished_task_count_for_source(

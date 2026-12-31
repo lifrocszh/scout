@@ -1085,9 +1085,7 @@ fn dispatch(
     }
     let excluded = context.quota_satisfied_source_ids(frontier)?;
     let reached_target = context.completion_stop_reason(frontier)?;
-    let unfinished = frontier
-        .unfinished_task_count_excluding(&run_id, &[])
-        .map_err(to_status)?;
+    let unfinished = frontier.has_unfinished_tasks(&run_id).map_err(to_status)?;
     let live_leases = frontier
         .live_leased_task_count_excluding(&run_id, &excluded)
         .map_err(to_status)?;
@@ -1410,15 +1408,15 @@ fn publish_completed_run(
 
 fn completion_reason(
     reached_target: Option<&'static str>,
-    unfinished: usize,
+    unfinished: bool,
 ) -> Option<&'static str> {
     if reached_target == Some("duration_reached") {
         return reached_target;
     }
-    if unfinished == 0 {
-        Some("frontier_exhausted")
-    } else {
+    if unfinished {
         reached_target
+    } else {
+        Some("frontier_exhausted")
     }
 }
 
@@ -1475,18 +1473,18 @@ mod tests {
         );
         assert_eq!(accepted_result_jobs, 2);
         assert_eq!(
-            completion_reason(Some("page_target_reached"), 3),
+            completion_reason(Some("page_target_reached"), true),
             Some("page_target_reached")
         );
         assert_eq!(
-            completion_reason(Some("page_target_reached"), 0),
+            completion_reason(Some("page_target_reached"), false),
             Some("frontier_exhausted")
         );
         assert_eq!(
-            completion_reason(Some("duration_reached"), 0),
+            completion_reason(Some("duration_reached"), false),
             Some("duration_reached")
         );
-        assert_eq!(completion_reason(None, 1), None);
-        assert_eq!(completion_reason(None, 0), Some("frontier_exhausted"));
+        assert_eq!(completion_reason(None, true), None);
+        assert_eq!(completion_reason(None, false), Some("frontier_exhausted"));
     }
 }

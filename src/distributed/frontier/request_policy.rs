@@ -6,6 +6,16 @@ use crate::error::Error;
 use crate::url::normalize_origin;
 use std::time::Duration;
 
+/// The earliest moment at which a waiting claim or permit could be served.
+pub(super) const NEXT_DISPATCH_DEADLINE: &str = "SELECT ceil(extract(epoch FROM (min(due)-clock_timestamp()))*1000)::BIGINT FROM (
+               (SELECT retry_at AS due FROM scout_crawl_tasks WHERE $2 AND crawl_run_id=$1 AND status='pending' AND retry_at>to_timestamp($6::BIGINT/1000.0) AND NOT(source_id=ANY($4::TEXT[])) ORDER BY retry_at LIMIT 1)
+               UNION ALL SELECT lease_deadline FROM scout_crawl_tasks WHERE $2 AND crawl_run_id=$1 AND status='leased' AND lease_deadline>to_timestamp($6::BIGINT/1000.0)
+               UNION ALL SELECT expires_at FROM scout_crawl_request_permits WHERE $3 AND crawl_run_id=$1 AND status='active' AND expires_at>to_timestamp($6::BIGINT/1000.0)
+               UNION ALL SELECT pending_deadline FROM scout_crawl_request_permits WHERE $3 AND crawl_run_id=$1 AND status='pending'
+               UNION ALL SELECT spacing.next_allowed_at FROM scout_crawl_request_spacing AS spacing WHERE $3 AND spacing.crawl_run_id=$1 AND spacing.next_allowed_at>to_timestamp($6::BIGINT/1000.0) AND EXISTS(SELECT 1 FROM scout_crawl_request_permits AS request WHERE request.crawl_run_id=$1 AND request.status='pending' AND spacing.schedule_key IN (request.origin,request.schedule_key))
+               UNION ALL SELECT created_at+($5::BIGINT*interval '1 second') FROM scout_crawl_runs WHERE $2 AND crawl_run_id=$1
+             ) deadlines";
+
 impl FrontierStore {
     /// Persist run identity and immutable shared policy limits before workers start.
     pub(crate) fn configure_run(
@@ -702,16 +712,22 @@ impl FrontierStore {
     ) -> Result<Option<Duration>, Error> {
         let duration = i64::try_from(max_duration_seconds)
             .map_err(|_| Error::invalid("crawl duration too large"))?;
-        self.client.query_one(
-            "SELECT ceil(extract(epoch FROM (min(due)-clock_timestamp()))*1000)::BIGINT FROM (
-               SELECT retry_at AS due FROM scout_crawl_tasks WHERE $2 AND crawl_run_id=$1 AND status='pending' AND retry_at>to_timestamp($6::BIGINT/1000.0) AND NOT(source_id=ANY($4::TEXT[]))
-               UNION ALL SELECT lease_deadline FROM scout_crawl_tasks WHERE $2 AND crawl_run_id=$1 AND status='leased' AND lease_deadline>to_timestamp($6::BIGINT/1000.0)
-               UNION ALL SELECT expires_at FROM scout_crawl_request_permits WHERE $3 AND crawl_run_id=$1 AND status='active' AND expires_at>to_timestamp($6::BIGINT/1000.0)
-               UNION ALL SELECT pending_deadline FROM scout_crawl_request_permits WHERE $3 AND crawl_run_id=$1 AND status='pending'
-               UNION ALL SELECT spacing.next_allowed_at FROM scout_crawl_request_spacing AS spacing WHERE $3 AND spacing.crawl_run_id=$1 AND spacing.next_allowed_at>to_timestamp($6::BIGINT/1000.0) AND EXISTS(SELECT 1 FROM scout_crawl_request_permits AS request WHERE request.crawl_run_id=$1 AND request.status='pending' AND spacing.schedule_key IN (request.origin,request.schedule_key))
-               UNION ALL SELECT created_at+($5::BIGINT*interval '1 second') FROM scout_crawl_runs WHERE $2 AND crawl_run_id=$1
-             ) deadlines", &[&run_id, &claims, &permits, &excluded_sources, &duration, &reference_unix_ms])
-            .map(|row| row.get::<_, Option<i64>>(0).map(|millis| Duration::from_millis(millis.max(1) as u64)))
+        self.client
+            .query_one(
+                NEXT_DISPATCH_DEADLINE,
+                &[
+                    &run_id,
+                    &claims,
+                    &permits,
+                    &excluded_sources,
+                    &duration,
+                    &reference_unix_ms,
+                ],
+            )
+            .map(|row| {
+                row.get::<_, Option<i64>>(0)
+                    .map(|millis| Duration::from_millis(millis.max(1) as u64))
+            })
             .map_err(|error| Error::database("read scheduling deadline", &error))
     }
 

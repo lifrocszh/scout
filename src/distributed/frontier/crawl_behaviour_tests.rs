@@ -525,3 +525,56 @@ fn postgres_discoveries_count_the_frontier_only_near_the_cap() {
     assert_eq!(bound(&mut store), None);
     assert_eq!(complete(&mut store, 2), 1, "the requeued task counts");
 }
+
+#[test]
+#[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+fn postgres_dispatch_checks_do_not_walk_a_large_frontier() {
+    let (run, mut store) = TestRun::new("dispatch-plan");
+    store
+        .ensure_run(&run.run_id, &sha256_hex(run.run_id.as_bytes()))
+        .unwrap();
+    assert!(!store.has_unfinished_tasks(&run.run_id).unwrap());
+    store
+        .client
+        .execute(
+            "INSERT INTO scout_crawl_tasks(crawl_run_id, source_id, origin, schedule_key,
+                 normalized_url, max_task_attempts, idempotency_key, retry_at)
+             SELECT $1, 'docs', 'https://a.example', 'https://a.example',
+                    'https://a.example/' || page, 2,
+                    encode(sha256(($1 || page)::BYTEA), 'hex'),
+                    clock_timestamp() + page * interval '1 minute'
+             FROM generate_series(1, 7000) AS page",
+            &[&run.run_id],
+        )
+        .unwrap();
+    assert!(store.has_unfinished_tasks(&run.run_id).unwrap());
+
+    let excluded: &[String] = &[];
+    let reference = store.dispatch_clock_ms().unwrap();
+    let checks: [(&str, &[&(dyn postgres::types::ToSql + Sync)]); 2] = [
+        (tasks::HAS_UNFINISHED_TASK, &[&run.run_id]),
+        (
+            request_policy::NEXT_DISPATCH_DEADLINE,
+            &[&run.run_id, &true, &true, &excluded, &3600_i64, &reference],
+        ),
+    ];
+    for (statement, parameters) in checks {
+        let plan = store
+            .client
+            .query(
+                &format!("EXPLAIN (ANALYZE, TIMING OFF) {statement}"),
+                parameters,
+            )
+            .unwrap()
+            .iter()
+            .map(|row| row.get::<_, String>(0))
+            .collect::<Vec<_>>();
+        let rows = task_rows_read(&plan);
+        assert!(rows < 50.0, "read {rows} task rows:\n{}", plan.join("\n"));
+    }
+    let delay = store
+        .next_dispatch_delay(&run.run_id, true, true, excluded, 3600, reference)
+        .unwrap()
+        .unwrap();
+    assert!((Duration::from_secs(50)..=Duration::from_secs(61)).contains(&delay));
+}
