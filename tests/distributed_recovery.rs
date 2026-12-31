@@ -399,6 +399,15 @@ impl Run {
             .unwrap()
             .get(0)
     }
+    fn stop_reason(&mut self) -> Option<String> {
+        self.database
+            .query_one(
+                "SELECT stop_reason FROM scout_crawl_runs WHERE crawl_run_id=$1",
+                &[&self.id],
+            )
+            .unwrap()
+            .get(0)
+    }
     fn finish_workers(&self, workers: &mut [Process]) {
         for worker in workers {
             wait(
@@ -849,6 +858,61 @@ fn completion_waits_for_accepted_capture_spool_projection() {
         .query_row("SELECT count(*) FROM captures", [], |row| row.get(0))
         .unwrap();
     assert_eq!(projected_after_release, 1);
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn run_completes_after_a_worker_died_and_the_others_left() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/slow", "/good"])], 1, 0, 50, 2);
+    let _coordinator = run.coordinator("abandoned-lease");
+    let dying = run.worker("dying-worker", None);
+    fixture.wait_path("/slow");
+    drop(dying);
+    // Long enough for the other worker to reach the target and leave first.
+    run.database
+        .execute(
+            "UPDATE scout_crawl_tasks SET lease_deadline=clock_timestamp()+interval '6 seconds'
+             WHERE crawl_run_id=$1 AND status='leased'",
+            &[&run.id],
+        )
+        .unwrap();
+    run.finish_workers(&mut [run.worker("last-worker", None)]);
+    assert_eq!(run.stop_reason(), None, "a lease is still live");
+    let left = Instant::now();
+    wait(|| run.stop_reason().is_some(), "completion without workers");
+    assert!(left.elapsed() < Duration::from_secs(15));
+    assert_eq!(run.stop_reason().as_deref(), Some("page_target_reached"));
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn run_ends_when_its_last_task_dies_on_the_final_attempt() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/slow"])], 5, 0, 50, 2);
+    let _coordinator = run.coordinator("final-attempt");
+    run.database
+        .execute(
+            "UPDATE scout_crawl_tasks SET task_attempt_count=max_task_attempts-1
+             WHERE crawl_run_id=$1",
+            &[&run.id],
+        )
+        .unwrap();
+    let dying = run.worker("dying-worker", None);
+    fixture.wait_path("/slow");
+    drop(dying);
+    let started = Instant::now();
+    run.finish_workers(&mut [run.worker("waiting-worker", None)]);
+    wait(|| run.stop_reason().is_some(), "run completion");
+    // The configured duration is 40 seconds.
+    assert!(
+        started.elapsed() < Duration::from_secs(15),
+        "ended after {:?}: {:?}",
+        started.elapsed(),
+        run.stop_reason()
+    );
+    assert_eq!(run.stop_reason().as_deref(), Some("frontier_exhausted"));
+    assert_eq!(run.count("scout_crawl_tasks", "status='failed'"), 1);
 }
 
 #[test]

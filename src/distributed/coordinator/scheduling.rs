@@ -1107,6 +1107,7 @@ fn dispatch(
         });
     }
     let stop_reason = completion_reason(reached_target, unfinished);
+    let mut wake = None;
     if let Some(stop_reason) = stop_reason {
         if !waits.claims.is_empty() {
             stop_claims(context, frontier, waits, events, claim_completions)?;
@@ -1141,6 +1142,10 @@ fn dispatch(
             result_jobs,
             events,
         )?;
+        if !matches!(waits.completion, Completion::Published) {
+            // The holder of the last live lease may be gone, and no worker has to ask again.
+            wake = frontier.next_lease_expiry(&run_id).map_err(to_status)?;
+        }
     } else if !waits.claims.is_empty() {
         let assignment_budget = claim_assignment_budget(
             can_assign,
@@ -1173,6 +1178,11 @@ fn dispatch(
                 };
                 let Some(task) = task else {
                     waits.claims.push_front(claim);
+                    // The claim fails tasks whose final lease expired. If that ended the
+                    // frontier, no deadline is left to wake the pass that completes the run.
+                    if !frontier.has_unfinished_tasks(&run_id).map_err(to_status)? {
+                        wake = Some(Duration::ZERO);
+                    }
                     break;
                 };
                 events.push(Event {
@@ -1308,6 +1318,10 @@ fn dispatch(
         (Some(retry), Some(scheduled)) => Some(retry.min(scheduled)),
         (Some(retry), None) => Some(retry),
         (None, scheduled) => scheduled,
+    };
+    let delay = match (delay, wake) {
+        (Some(delay), Some(wake)) => Some(delay.min(wake)),
+        (delay, wake) => delay.or(wake),
     };
     let delay = if capacity.paused && waits.permits.is_empty() {
         Some(super::storage_pressure::RECHECK_INTERVAL)

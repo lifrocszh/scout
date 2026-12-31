@@ -33,6 +33,22 @@ impl FrontierStore {
         usize::try_from(count).map_err(|_| Error::storage("live task count does not fit memory"))
     }
 
+    /// Time until the next live lease runs out; `None` without one.
+    pub(crate) fn next_lease_expiry(&mut self, run_id: &str) -> Result<Option<Duration>, Error> {
+        let millis: Option<i64> = self
+            .client
+            .query_one(
+                "SELECT ceil(extract(epoch FROM min(lease_deadline) - clock_timestamp()) * 1000)::BIGINT
+                 FROM scout_crawl_tasks
+                 WHERE crawl_run_id = $1 AND status = 'leased'
+                   AND lease_deadline > statement_timestamp()",
+                &[&run_id],
+            )
+            .map_err(|error| Error::database("read next lease deadline", &error))?
+            .get(0);
+        Ok(millis.map(|millis| Duration::from_millis(millis.max(1) as u64)))
+    }
+
     pub(crate) fn mark_run_failed(&mut self, run_id: &str) -> Result<(), Error> {
         self.client
             .execute(
