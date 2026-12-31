@@ -993,7 +993,7 @@ fn run_ends_when_its_last_task_dies_on_the_final_attempt() {
 #[ignore = "requires disposable PostgreSQL database"]
 fn restarted_coordinator_reports_a_completion_it_had_not_logged() {
     let fixture = Fixture::with_sitemaps("none");
-    let mut run = Run::new(&fixture, &[("docs", &["/good"])], 5, 0, 50, 2);
+    let run = Run::new(&fixture, &[("docs", &["/good"])], 5, 0, 50, 2);
     let coordinator = run.coordinator("before-crash");
     run.finish_workers(&mut [run.worker("only-worker", None)]);
     let completions = |run: &Run| {
