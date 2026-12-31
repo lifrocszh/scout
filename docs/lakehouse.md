@@ -184,7 +184,8 @@ failure prints every failing rule with examples and exits 1.
 | `counts.silver_match_snapshot` | A loaded snapshot has fewer or more Silver rows than its manifest (a partial load) |
 | `counts.events_match_snapshot` | A `corpus_snapshot_published` event's counts differ from the loaded snapshot |
 | `lineage.every_snapshot_traced` | A loaded snapshot has no lineage row |
-| `freshness.sla_<h>h` | An Origin's newest snapshot is older than `--freshness-sla-hours` (as of `--as-of`, default now) |
+| `lake.has_snapshots` | `check` finds no loaded snapshot: a wrong `--lake`, or a load that never ran. Loads do not apply it, because events may come first |
+| `freshness.sla_<h>h` | An Origin's newest snapshot is older than `--freshness-sla-hours` (as of `--as-of`, default now), or the lake has snapshots but no freshness rows |
 
 Snapshot IDs are content-derived, so another crawl run can publish the same snapshot again.
 `counts.events_match_snapshot` compares counts, not runs.

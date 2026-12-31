@@ -58,7 +58,10 @@ def cmd_load_events(args):
 
 def cmd_check(args):
     as_of = args.as_of or t.now_utc()
-    for result in quality.check_lake(query.connect(args.lake), as_of, args.freshness_sla_hours):
+    results = quality.check_lake(
+        query.connect(args.lake), as_of, args.freshness_sla_hours, require_snapshots=True
+    )
+    for result in results:
         print(result.line())
 
 

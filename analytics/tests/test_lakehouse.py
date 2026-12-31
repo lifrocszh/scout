@@ -560,6 +560,28 @@ class Cli(unittest.TestCase):
                 self.run_cli("load-snapshot", "--lake", lake, "--data-dir", missing)[0], 2
             )
 
+    def test_check_fails_on_a_lake_without_data(self):
+        with tempfile.TemporaryDirectory() as work:
+            for lake in (Path(work) / "missing", Path(work) / "events-only"):
+                if lake.name == "events-only":
+                    code, _, err = self.run_cli(
+                        "load-events", "--lake", str(lake), "--jsonl", str(fixture.EVENTS)
+                    )
+                    self.assertEqual(code, 0, err)
+                for freshness in ([], ["--freshness-sla-hours", "24"]):
+                    with self.subTest(lake=lake.name, freshness=freshness):
+                        code, out, err = self.run_cli("check", "--lake", str(lake), *freshness)
+                        self.assertEqual(code, 1, out)
+                        self.assertIn("FAIL lake.has_snapshots", err)
+
+    def test_check_fails_the_freshness_sla_when_gold_is_missing(self):
+        with tempfile.TemporaryDirectory() as lake:
+            fixture.load_all(lake)
+            shutil.rmtree(t.GOLD_ORIGIN_FRESHNESS.path(lake))
+            code, out, err = self.run_cli("check", "--lake", lake, "--freshness-sla-hours", "1e6")
+            self.assertEqual(code, 1, out)
+            self.assertIn("FAIL freshness.sla_", err)
+
 
 if __name__ == "__main__":
     unittest.main()

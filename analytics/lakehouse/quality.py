@@ -307,12 +307,23 @@ LAKE_RULES = {
 }
 
 
-def check_lake(con, as_of, freshness_sla_hours):
-    """Lake rules over a DuckDB connection from query.connect(). Raises on failure."""
+def check_lake(con, as_of, freshness_sla_hours, require_snapshots=False):
+    """Lake rules over a DuckDB connection from query.connect(). Raises on failure.
+
+    The rules look for bad rows, and a missing table is registered empty, so a wrong lake path
+    breaks none of them. ``require_snapshots`` makes that a failure; a load cannot ask for it,
+    because events may arrive before the first snapshot.
+    """
     results = [
         result(rule, [row[0] for row in con.execute(sql).fetchall()])
         for rule, sql in LAKE_RULES.items()
     ]
+    snapshots = con.execute("SELECT COUNT(*) FROM silver_snapshots").fetchone()[0]
+    if require_snapshots:
+        problems = (
+            [] if snapshots else ["no snapshot is loaded; wrong --lake, or nothing loaded yet"]
+        )
+        results.append(result("lake.has_snapshots", problems))
     if freshness_sla_hours is not None:
         cutoff = as_of - timedelta(hours=freshness_sla_hours)
         stale = con.execute(
@@ -320,5 +331,9 @@ def check_lake(con, as_of, freshness_sla_hours):
             "FROM gold_origin_freshness WHERE latest_snapshot_at_utc < ? ORDER BY origin",
             [cutoff],
         ).fetchall()
-        results.append(result(f"freshness.sla_{freshness_sla_hours:g}h", [row[0] for row in stale]))
+        problems = [row[0] for row in stale]
+        origins = con.execute("SELECT COUNT(*) FROM gold_origin_freshness").fetchone()[0]
+        if snapshots and not origins:
+            problems.append("gold_origin_freshness is empty; load the newest snapshot again")
+        results.append(result(f"freshness.sla_{freshness_sla_hours:g}h", problems))
     return enforce(results)
