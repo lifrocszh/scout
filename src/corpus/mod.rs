@@ -782,6 +782,13 @@ pub(crate) fn materialize_existing_spool(
     let config = &scoped_config;
     let crawl_dir = data_dir.join("crawls").join(source_run_id);
     let spool_path = crawl_dir.join("capture-spool.sqlite3");
+    let staging = data_dir
+        .join("corpora")
+        .join(format!(".staging-{source_run_id}"));
+    let preserved = data_dir
+        .join("corpora")
+        .join(format!(".interrupted-{source_run_id}"));
+    reopen_interrupted_seal(data_dir, &crawl_dir, &[&staging, &preserved])?;
     if crawl_dir.join("crawl-manifest.json").is_file() {
         read_source_run_summary(data_dir, source_run_id, config_path, config)?;
         let snapshot = publish_sealed_snapshot(data_dir, source_run_id, config, None)?;
@@ -821,12 +828,6 @@ pub(crate) fn materialize_existing_spool(
         )));
     }
 
-    let staging = data_dir
-        .join("corpora")
-        .join(format!(".staging-{source_run_id}"));
-    let preserved = data_dir
-        .join("corpora")
-        .join(format!(".interrupted-{source_run_id}"));
     if preserved.exists() {
         if !["pages.jsonl", "aliases.jsonl", "passages.jsonl"]
             .iter()
@@ -891,6 +892,48 @@ pub(crate) fn materialize_existing_spool(
         json!({"source_run_id": source_run_id, "snapshot_id": snapshot.id, "unique_groups": total_groups}),
     );
     Ok(snapshot)
+}
+
+/// Sealing writes the Crawl manifest and then moves the staged snapshot into place. After a crash
+/// between the two, the manifest names a snapshot that does not exist and a staged copy is left.
+/// Take the manifests back, so that the materialization runs again.
+fn reopen_interrupted_seal(
+    data_dir: &Path,
+    crawl_dir: &Path,
+    staged: &[&Path],
+) -> Result<(), Error> {
+    let crawl_manifest = crawl_dir.join("crawl-manifest.json");
+    let snapshot_id = File::open(&crawl_manifest)
+        .ok()
+        .and_then(|file| {
+            serde_json::from_reader::<_, SealedCrawlManifest>(BufReader::new(file)).ok()
+        })
+        .and_then(|manifest| manifest.snapshot_id);
+    let Some(snapshot_id) = snapshot_id else {
+        return Ok(());
+    };
+    if data_dir.join("corpora").join(snapshot_id).exists()
+        || !staged.iter().any(|directory| directory.exists())
+    {
+        return Ok(());
+    }
+    // The Crawl manifest goes last: until then, another crash leads back here.
+    for path in staged
+        .iter()
+        .map(|directory| directory.join("snapshot-manifest.json"))
+        .chain([crawl_manifest])
+    {
+        match fs::remove_file(&path) {
+            Err(error) if error.kind() != io::ErrorKind::NotFound => {
+                return Err(Error::storage(format!(
+                    "reopen interrupted seal {}: {error}",
+                    path.display()
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn config_for_materialization(

@@ -1414,6 +1414,55 @@ fn prune_refuses_to_guess_which_generation_is_active() {
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
 
+/// Cut the log of a local Crawl where a coordinator stops writing, so that the Crawl can be
+/// materialized by a separate command.
+fn end_log_like_a_coordinator(data_dir: &Path, run_id: &str) {
+    let log = data_dir.join("logs").join(format!("{run_id}.jsonl"));
+    let events = fs::read_to_string(&log).expect("read Crawl log");
+    let reported = events
+        .lines()
+        .take_while(|line| !line.contains("\"crawl.completed\""))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    fs::write(&log, reported).expect("end the log at the coordinator's last event");
+}
+
+#[test]
+fn materialization_finishes_a_seal_that_a_crash_interrupted() {
+    let data_dir = temp_dir("interrupted-seal");
+    let (origin, server) = fixture_server();
+    let config = write_config(&data_dir, &origin, "");
+    let config = config.to_str().expect("config path");
+    let output = scout(&data_dir, &["crawl", "--config", config]);
+    server.join().expect("join fixture server");
+    assert!(output.status.success());
+    let run_id = find_single_child(&data_dir, "crawls")
+        .file_name()
+        .and_then(|name| name.to_str())
+        .expect("run ID")
+        .to_owned();
+    end_log_like_a_coordinator(&data_dir, &run_id);
+    let sealed = find_single_child(&data_dir, "corpora");
+    // The Crawl manifest is written before the snapshot is moved into place. A crash between the
+    // two leaves the staged copy, on a second attempt under its other name.
+    for left_behind in [".staging", ".interrupted"] {
+        let staged = data_dir
+            .join("corpora")
+            .join(format!("{left_behind}-{run_id}"));
+        fs::rename(&sealed, &staged).expect("undo the last step of sealing");
+        scout_ok(
+            &data_dir,
+            &["crawl", "--config", config, "--materialize-spool", &run_id],
+        );
+        assert!(sealed.join("snapshot-manifest.json").is_file());
+        for name in [".staging", ".interrupted"] {
+            let leftover = data_dir.join("corpora").join(format!("{name}-{run_id}"));
+            let _ = fs::remove_dir_all(leftover);
+        }
+    }
+    fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
 #[test]
 fn an_unchanged_recrawl_reuses_the_sealed_snapshot() {
     let data_dir = temp_dir("recrawl");
@@ -1472,14 +1521,7 @@ fn an_unchanged_recrawl_reuses_the_sealed_snapshot() {
     // run's log to end where the coordinator stops writing. Every path through it accepts the
     // snapshot the first run sealed: a repeated publication, a first materialization, and one that
     // continues from files an interrupted attempt left behind.
-    let log = data_dir.join("logs").join(format!("{second_run}.jsonl"));
-    let events = fs::read_to_string(&log).expect("read second Crawl log");
-    let reported = events
-        .lines()
-        .take_while(|line| !line.contains("\"crawl.completed\""))
-        .map(|line| format!("{line}\n"))
-        .collect::<String>();
-    fs::write(&log, reported).expect("end the log at the coordinator's last event");
+    end_log_like_a_coordinator(&data_dir, &second_run);
     let materialize = [
         "crawl",
         "--config",
