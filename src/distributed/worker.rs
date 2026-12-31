@@ -789,11 +789,12 @@ async fn process_task(ctx: &WorkerContext, lease: &proto::Lease) -> Result<TaskR
             });
         }
     };
-    let started = std::time::Instant::now();
+    let deadline = std::time::Instant::now()
+        .checked_add(Duration::from_millis(ctx.config.max_extraction_millis));
     let extraction_url = current.clone();
     let min_content_chars = ctx.config.min_content_chars;
     let extraction_result = tokio::task::spawn_blocking(move || {
-        crate::crawl::extract::extract(&html, &extraction_url, min_content_chars)
+        crate::crawl::extract::extract_until(deadline, &html, &extraction_url, min_content_chars)
     })
     .await
     .map_err(|error| Error::storage(format!("extract page content in worker: {error}")))?;
@@ -807,13 +808,6 @@ async fn process_task(ctx: &WorkerContext, lease: &proto::Lease) -> Result<TaskR
             });
         }
     };
-    if started.elapsed() > Duration::from_millis(ctx.config.max_extraction_millis) {
-        return Ok(TaskReport {
-            capture: None,
-            rejection_reason: "extraction_cpu_budget_exceeded".into(),
-            discovered_urls: discovered.into_iter().collect(),
-        });
-    }
     discovered.extend(extracted.links.iter().cloned());
     let body_hash = sha256_hex(&response.body);
     let capture = proto::CaptureData {

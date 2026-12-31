@@ -1,7 +1,7 @@
 mod discovery;
 
 use super::super::MAX_REDIRECTS;
-use super::super::extract::extract;
+use super::super::extract::extract_until;
 use super::super::spool::CaptureSpool;
 use super::helpers::{owner_for, schedule_key};
 use super::request::{
@@ -157,18 +157,13 @@ impl<'a> CrawlWorker<'a> {
                 Ok(html) => html.trim_start_matches('\u{feff}').to_string(),
                 Err(_) => return Ok(FetchOutcome::Rejected("body_decode_failed".into())),
             };
-            let extraction_started = Instant::now();
-            let extracted = match extract(&html, &current, self.config.min_content_chars) {
-                Ok(page) => page,
-                Err(reason) => return Ok(FetchOutcome::Rejected(reason)),
-            };
-            if extraction_started.elapsed()
-                > Duration::from_millis(self.config.max_extraction_millis)
-            {
-                return Ok(FetchOutcome::Rejected(
-                    "extraction_cpu_budget_exceeded".into(),
-                ));
-            }
+            let deadline = Instant::now()
+                .checked_add(Duration::from_millis(self.config.max_extraction_millis));
+            let extracted =
+                match extract_until(deadline, &html, &current, self.config.min_content_chars) {
+                    Ok(page) => page,
+                    Err(reason) => return Ok(FetchOutcome::Rejected(reason)),
+                };
             return Ok(FetchOutcome::Admitted {
                 source_id,
                 final_url: current.to_string(),
