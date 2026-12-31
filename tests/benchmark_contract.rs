@@ -631,3 +631,55 @@ fn benchmark_can_run_serving_only_without_fresh_staging() {
     assert!(!phases.contains("crawl-fresh-staging"));
     assert!(!phases.contains("index-fresh-staging"));
 }
+
+#[test]
+fn evaluation_of_the_active_generation_requires_the_packages_snapshot() {
+    let (data_dir, _crawl_dir, _generation_id, snapshot_id) = prepare_generation();
+    let package = write_queries(data_dir.path());
+    let judgments = fs::read_to_string(package.join("queries.jsonl"))
+        .expect("read evaluation queries")
+        .lines()
+        .map(|line| {
+            let query: Value = serde_json::from_str(line).expect("parse evaluation query");
+            let row = json!({"query_id": query["query_id"], "page_id": "page", "grade": 3});
+            format!("{row}\n")
+        })
+        .collect::<String>();
+    fs::write(package.join("judgments.jsonl"), judgments).expect("write judgments");
+    let evaluate = |package_snapshot: &str| {
+        let metadata = json!({
+            "evaluation_id": "eval-contract",
+            "corpus_snapshot_id": package_snapshot,
+            "build_id": "build-contract",
+            "model_digest": "sha256:model-contract",
+            "judges": ["judge-a", "judge-b"],
+            "adjudication": "independent-then-adjudicated",
+        });
+        fs::write(package.join("metadata.json"), metadata.to_string()).expect("write metadata");
+        run_scout(
+            data_dir.path(),
+            &[
+                "evaluate".into(),
+                "--package".into(),
+                package.display().to_string(),
+            ],
+        )
+    };
+
+    let matching = evaluate(&snapshot_id);
+    assert!(
+        matching.status.success(),
+        "evaluation failed: {}",
+        String::from_utf8_lossy(&matching.stderr)
+    );
+    let other = evaluate(&format!("snapshot-{}", "0".repeat(64)));
+    assert!(
+        !other.status.success(),
+        "a package for another snapshot was scored"
+    );
+    let stderr = String::from_utf8_lossy(&other.stderr);
+    assert!(
+        stderr.contains("does not match the active Generation"),
+        "stderr: {stderr}"
+    );
+}

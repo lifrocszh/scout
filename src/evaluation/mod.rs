@@ -470,7 +470,14 @@ fn evaluate_package(package: &Path, data_dir: &Path, run_id: &str) -> Result<Val
         ));
     }
     let generation = if ranking_bytes.is_none() {
-        Some(IndexGeneration::at(data_dir).open_active()?)
+        let generation = IndexGeneration::at(data_dir).open_active()?;
+        let expected = metadata_string(&metadata, &["corpus_snapshot_id", "corpus_snapshot"]);
+        if expected.as_deref() != Some(generation.info().corpus_snapshot_id.as_str()) {
+            return Err(Error::invalid(
+                "evaluation corpus_snapshot_id does not match the active Generation",
+            ));
+        }
+        Some(generation)
     } else {
         None
     };
