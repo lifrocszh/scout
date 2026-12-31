@@ -326,8 +326,9 @@ SCOUT_SOURCES_CONFIG_FILE=./docker/sources.fixture-slow.toml docker compose --pr
 
 The coordinator and workers exit when the crawl ends, and Prometheus then marks their series stale.
 Grafana still draws the history; instant queries do not see them, so use `max_over_time(...)`
-(the dashboard's tiles do). `SCOUT_METRICS_LINGER_SECS=10` keeps them serving that long after the
-crawl, so a short crawl still gets a last scrape. The smoke test sets it.
+(the dashboard's tiles do). The coordinator keeps serving for 8 seconds after the crawl, so that its
+final task counts are scraped; `SCOUT_METRICS_LINGER_SECS=10` sets this for the coordinator and the
+workers, so a short crawl still gets a last scrape of both. The smoke test sets it.
 
 The dashboard (`deploy/grafana/dashboards/scout.json`) shows throughput, frontier depth by status,
 lease expirations and renewals, fencing rejections, crawl quality (dead letters, throttling,
@@ -375,7 +376,7 @@ series (more fold into `overflow`). URLs and task IDs are never labels.
 | Environment variable | Default | Meaning |
 | --- | --- | --- |
 | `SCOUT_METRICS_BIND` | unset (off) | `/metrics` address; `--metrics-bind` overrides it |
-| `SCOUT_METRICS_LINGER_SECS` | `0` | Keep serving this long after the process finishes |
+| `SCOUT_METRICS_LINGER_SECS` | `0` (coordinator: Compose `8`, chart `12`) | Keep serving this long after the process finishes |
 | `SCOUT_METRICS_SAMPLE_SECS` | `5` (Compose: `2`) | Coordinator: how often to sample frontier depth |
 | `SCOUT_WORKER_DRAIN_SECS` | `20` | Worker: seconds an in-flight task may run after SIGTERM/SIGINT before its lease is released |
 | `SCOUT_WORKER_IDLE_WHEN_DONE` | unset | Worker: when `1`/`true`, wait to be stopped after the crawl ends instead of exiting |

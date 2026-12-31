@@ -19,7 +19,7 @@
 #         Grafana: http://127.0.0.1:3000 (dashboard "Scout overview").
 #         Prometheus: http://127.0.0.1:9090, with the alert rules of deploy/prometheus/alerts.yml
 #         on its Alerts page (docs/runbook.md, "Alerts"). The fixture crawl ends in seconds, so
-#         keep the processes up for a last scrape with SCOUT_METRICS_LINGER_SECS=10.
+#         keep the workers up for a last scrape too with SCOUT_METRICS_LINGER_SECS=10.
 #   kafka Apache Kafka (KRaft, one node), the outbox relay and a reducer that rebuilds the
 #         snapshot from Kafka alone and checks it against the live one (ADR 0003, #13):
 #           docker compose --profile kafka up --scale worker=3
@@ -97,8 +97,9 @@ services:
       SCOUT_METRICS_BIND: 0.0.0.0:9101
       # How often the frontier-depth gauges are sampled from Postgres.
       SCOUT_METRICS_SAMPLE_SECS: ${SCOUT_METRICS_SAMPLE_SECS:-2}
-      # Seconds to keep serving /metrics after the crawl, for a final scrape.
-      SCOUT_METRICS_LINGER_SECS: ${SCOUT_METRICS_LINGER_SECS:-0}
+      # Seconds to keep serving /metrics after the crawl, for a final scrape: more than the
+      # sampling plus the scrape interval, or ScoutCoordinatorDown takes the end for an outage.
+      SCOUT_METRICS_LINGER_SECS: ${SCOUT_METRICS_LINGER_SECS:-8}
     volumes:
       - scout-data:/data
       - scout-models:/data/models

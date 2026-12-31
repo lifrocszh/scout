@@ -71,8 +71,10 @@ coordinator:
   # the binary's defaults (4 each).
   dbLanes: ""
   completionLanes: ""
-  # Seconds to keep serving /metrics after the crawl ends, for a final scrape.
-  metricsLingerSeconds: 0
+  # Seconds to keep serving /metrics after the crawl ends, for a final scrape. Keep it above
+  # metricsSampleSeconds plus Prometheus's scrape interval (5s in deploy/prometheus/prometheus-k8s.yml):
+  # the ScoutCoordinatorDown alert needs the final task count.
+  metricsLingerSeconds: 12
   # How often the frontier-depth gauges are sampled from Postgres.
   metricsSampleSeconds: 5
   # Extra environment variables, e.g. [{name: SCOUT_DISTRIBUTED_METRICS, value: "1"}] for per-RPC

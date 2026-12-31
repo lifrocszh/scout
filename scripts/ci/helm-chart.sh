@@ -59,4 +59,14 @@ if SCOUT_CRAWL_RUN_ID=run-a bash "$work/command"; then fail "an index step over 
 [ $((SECONDS - started)) -lt 10 ] || fail "an index step over the limit is not stopped"
 pass "the index Job's time limit starts when the crawl has finished"
 
+# --- coordinator ---
+# ScoutCoordinatorDown (deploy/prometheus/alerts.yml) tells a finished coordinator from a lost one by
+# its last task count, so the final count has to be sampled and scraped before the process ends.
+coordinator=$(render coordinator.yaml)
+seconds() { grep -A1 "name: $1\$" <<<"$coordinator" | sed -n 's/.*value: "\([0-9]*\)"/\1/p'; }
+scrape=$(sed -n 's/^  scrape_interval: \([0-9]*\)s$/\1/p' deploy/prometheus/prometheus-k8s.yml)
+[ "$(seconds SCOUT_METRICS_LINGER_SECS)" -gt $(($(seconds SCOUT_METRICS_SAMPLE_SECS) + scrape)) ] ||
+  fail "a finished coordinator stops serving /metrics before its final task count is scraped"
+pass "a finished coordinator serves /metrics until its final task count is scraped"
+
 echo "helm-chart: PASS"

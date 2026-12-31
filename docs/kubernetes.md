@@ -115,8 +115,9 @@ Pods carry `prometheus.io/scrape` annotations, and
 scrape jobs named `scout-coordinator`, `scout-worker` and `scout-serve` (plus `scout-kafka-relay`
 and `scout-kafka-reducer` with `kafka.enabled=true`) with plain Kubernetes service
 discovery, so the Grafana dashboard in `deploy/grafana` works unchanged and no Prometheus Operator is
-needed. A finished coordinator stops serving `/metrics` (`coordinator.metricsLingerSeconds` keeps it
-up for a last scrape).
+needed. A finished coordinator stops serving `/metrics` after `coordinator.metricsLingerSeconds` (12),
+which leaves time for a last scrape. With a scrape interval above 5 seconds raise it by as much, or
+ScoutCoordinatorDown can take the finished crawl for a lost coordinator.
 
 The alert rules in [`deploy/prometheus/alerts.yml`](../deploy/prometheus/alerts.yml) (what each means
 and what to do: [runbook](runbook.md#alerts)) work on those job names. `prometheus-k8s.yml` loads them

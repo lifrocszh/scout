@@ -226,7 +226,7 @@ only the metrics listed in the README and the `up` series of the scrape jobs.
 | [ScoutDeadLetterQueueGrowing](#scoutdeadletterqueuegrowing) | warning | the dead-letter queue grew in the last 15 minutes |
 | [ScoutWorkersBelowExpected](#scoutworkersbelowexpected) | warning | fewer than 3 workers answer their scrape for 5 minutes during a crawl |
 | [ScoutWorkerTargetDown](#scoutworkertargetdown) | warning | a worker target does not answer its scrape for 5 minutes during a crawl |
-| [ScoutCoordinatorDown](#scoutcoordinatordown) | critical | the coordinator does not answer its scrape for 2 minutes |
+| [ScoutCoordinatorDown](#scoutcoordinatordown) | critical | no coordinator answers its scrape for 2 minutes, and the last one had unfinished tasks |
 | [ScoutServeDown](#scoutservedown) | critical | the search API, scraped successfully within the last day, does not answer for 2 minutes |
 | [ScoutSearchErrorRateHigh](#scoutsearcherrorratehigh) | warning | over 5% of a mode's searches fail for 5 minutes (at least 20 searches in 5 minutes) |
 | [ScoutKafkaRelayLagHigh](#scoutkafkarelaylaghigh) | warning | over 1000 outbox events wait for the Kafka relay for 10 minutes (Kafka only) |
@@ -299,13 +299,22 @@ service discovery is not a target, and only ScoutWorkersBelowExpected sees it.
 Nothing claims or completes tasks while the coordinator is down, and workers exit and restart as
 their calls fail.
 
-- **Check.** Compose: `docker compose ps -a coordinator`. `Exited (0)` is a finished crawl, not a
-  failure: the coordinator exits when the run completes, so this alert also fires a few minutes after
-  every Compose crawl (Kubernetes restarts it). Anything else: `docker compose logs coordinator`,
-  `kubectl -n scout logs deploy/scout-coordinator --previous`, and `SELECT status FROM
-  scout_crawl_runs` (`active` resumes, `failed` does not).
-- **Do.** [Coordinator crash](#coordinator-crash). A deleted coordinator pod stops being a scrape
-  target instead of going down, so this alert does not see it; ScoutCrawlStalled does.
+The rule compares with the last task counts that were scraped. It sees a coordinator that does not
+answer and one that is gone altogether (a deleted pod that is not replaced), and it stays silent after
+a finished crawl, when the coordinator exits (Compose) or its pod parks (Kubernetes). ScoutCrawlStalled
+does not cover this case: only a running coordinator reports the counts it needs.
+
+- **Check.** Compose: `docker compose ps -a coordinator` and `docker compose logs coordinator`.
+  Kubernetes: `kubectl -n scout get pods -l app.kubernetes.io/component=coordinator` (no pod: scaled to
+  0; Pending: `describe pod` says why) and `kubectl -n scout logs deploy/scout-coordinator --previous`.
+  Then `SELECT status FROM scout_crawl_runs`: `active` resumes, `failed` does not, and `completed`
+  means the final counts were not scraped. In that case the coordinator has to serve `/metrics` longer
+  after the crawl: `SCOUT_METRICS_LINGER_SECS`, or `coordinator.metricsLingerSeconds` in the chart,
+  must exceed the sampling interval plus the scrape interval.
+- **Do.** [Coordinator crash](#coordinator-crash). A crawl you gave up on: the alert resolves a day
+  after the last scrape, or when a new crawl starts.
+- **Not covered.** A coordinator that never started has no counts, so the alert is silent: check
+  `docker compose ps -a` or `kubectl -n scout get pods` after starting a crawl.
 
 ### ScoutServeDown
 

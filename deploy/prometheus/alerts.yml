@@ -17,7 +17,7 @@
 # of workers, and the relay lag that counts as high.
 #
 # Alerts about a running crawl only fire while the coordinator reports unfinished tasks
-# (pending or leased). A finished crawl, in Compose where the processes then exit, is silent.
+# (pending or leased). A finished crawl, whose coordinator then stops, is silent.
 groups:
   - name: scout-crawl
     rules:
@@ -82,17 +82,28 @@ groups:
           description: "A worker is a scrape target but does not answer /metrics: it is not ready or is restarting."
           runbook_url: "https://github.com/lifrocszh/scout/blob/main/docs/runbook.md#scoutworkertargetdown"
 
-      # Under Compose the coordinator exits 0 when the crawl completes, which looks the same:
-      # `docker compose ps -a coordinator` tells them apart. A deleted coordinator pod stops being
-      # a target, so its `up` series disappears instead of reaching 0.
+      # No coordinator answers, and the last one that did had work left. That sees a target that is
+      # down as well as a deleted pod, whose `up` series disappears. It leaves out a finished crawl,
+      # after which the coordinator exits (Compose) or its pod parks (Kubernetes).
+      #
+      # The subquery finds the last count over all coordinators of the past day, so an earlier pod's
+      # leftovers do not count once a second one finished the run. A finished coordinator has to
+      # serve long enough for its zero to be scraped: SCOUT_METRICS_LINGER_SECS must exceed the
+      # sampling interval (SCOUT_METRICS_SAMPLE_SECS) plus the scrape interval, as the defaults do.
+      # The 5s step must not exceed the scrape interval by much, or it can miss that zero.
+      #
+      # A coordinator that was never scraped has no count, so one that never started is silent.
       - alert: ScoutCoordinatorDown
-        expr: up{job="scout-coordinator"} == 0
+        expr: |
+          last_over_time(sum(scout_frontier_tasks{status=~"pending|leased"})[1d:5s]) > 0
+          unless on()
+          max(up{job="scout-coordinator"}) == 1
         for: 2m
         labels:
           severity: critical
         annotations:
           summary: "The coordinator is down"
-          description: "The coordinator has not answered its scrape for 2 minutes. Workers cannot claim or report tasks until it is back."
+          description: "No coordinator has answered its scrape for 2 minutes, and the last one that did had unfinished tasks. Workers cannot claim or report tasks until it is back."
           runbook_url: "https://github.com/lifrocszh/scout/blob/main/docs/runbook.md#scoutcoordinatordown"
 
   - name: scout-serve
