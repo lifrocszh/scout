@@ -150,6 +150,8 @@ jobs:
       - run: python3 -B scripts/ci/check_md_links.py
       # docker/stack.sh, the Compose and Helm entrypoint, against a stub scout.
       - run: scripts/ci/stack-script.sh
+      # `make helm-lint` (the helm job) fails if any chart variant does, with stub tools.
+      - run: python3 -B tests/helm_lint_test.py
 
   # Prometheus alert rules (deploy/prometheus/alerts.yml): `promtool check` of the configs and rules and
   # `promtool test rules` of alerts_test.yml, with the prom/prometheus image the Compose obs profile
