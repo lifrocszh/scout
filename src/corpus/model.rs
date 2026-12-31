@@ -97,7 +97,7 @@ pub(crate) struct Manifest {
     pub(crate) snapshot_id: Option<String>,
     pub(crate) capture_selection_policy: &'static str,
     pub(crate) user_agent: String,
-    pub(crate) robots_user_agent: &'static str,
+    pub(crate) robots_user_agent: String,
     pub(crate) policy: CrawlPolicy,
     pub(crate) sources: Vec<Source>,
     pub(crate) pages: Vec<ManifestPage>,

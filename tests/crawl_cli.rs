@@ -681,6 +681,8 @@ fn index_activation_recovery_and_pinned_retention_fixture() {
         &fs::read(crawl_dir.join("crawl-manifest.json")).expect("read crawl manifest"),
     )
     .expect("parse crawl manifest");
+    // write_config sets user_agent = "FixtureBot/9.1".
+    assert_eq!(crawl_manifest["robots_user_agent"], "FixtureBot");
     let snapshot_id = crawl_manifest["snapshot_id"]
         .as_str()
         .expect("snapshot id")

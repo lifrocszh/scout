@@ -13,7 +13,7 @@ pub(crate) use model::{
 
 use crate::crawl::page_id;
 use crate::crawl::spool::CaptureSpool;
-use crate::crawl::{Capture, Config, ContentBlock, CrawlResult};
+use crate::crawl::{Capture, Config, ContentBlock, CrawlResult, product_token};
 use crate::distributed::frontier::{FrontierStore, events::SealedSnapshot};
 use crate::distributed::recrawl_policy::RecrawlPolicyStore;
 use crate::error::Error;
@@ -512,7 +512,7 @@ pub(crate) fn materialize(
         snapshot_id: Some(snapshot_id.clone()),
         capture_selection_policy: CAPTURE_SELECTION_POLICY,
         user_agent: config.user_agent.clone(),
-        robots_user_agent: "Scout",
+        robots_user_agent: product_token(&config.user_agent).into(),
         policy: config.policy(),
         sources: config.sources.clone(),
         pages: manifest_pages,
@@ -734,7 +734,7 @@ pub(crate) fn write_incomplete(
         snapshot_id: None,
         capture_selection_policy: CAPTURE_SELECTION_POLICY,
         user_agent: config.user_agent.clone(),
-        robots_user_agent: "Scout",
+        robots_user_agent: product_token(&config.user_agent).into(),
         policy: config.policy(),
         sources: config.sources.clone(),
         pages,

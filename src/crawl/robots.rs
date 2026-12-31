@@ -32,7 +32,7 @@ impl RobotsPolicy {
         let path = normalize_escapes(path)
             .replace('*', "%2A")
             .replace('$', "%24");
-        let product = product_token(user_agent);
+        let product = product_token(user_agent).to_ascii_lowercase();
         let names =
             |group: &RobotsGroup, name: &str| group.agents.iter().any(|agent| agent == name);
         let agent = if self.groups.iter().any(|group| names(group, &product)) {
@@ -52,14 +52,14 @@ impl RobotsPolicy {
     }
 }
 
-/// The name that robots.txt groups use for a crawler: `Scout/0.1 (+https://...)` is `scout`.
-fn product_token(user_agent: &str) -> String {
+/// The name that robots.txt groups use for a crawler, in any case: `Scout` for
+/// `Scout/0.1 (+https://...)`.
+pub(crate) fn product_token(user_agent: &str) -> &str {
     user_agent
         .trim_start()
         .split(|character: char| character == '/' || character.is_whitespace())
         .next()
         .unwrap_or_default()
-        .to_ascii_lowercase()
 }
 
 /// Whether a robots pattern matches the start of `path`. `*` stands for any characters and a

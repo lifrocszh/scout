@@ -2,7 +2,7 @@ use super::near_dup::NearDuplicateDetector;
 use super::*;
 use crate::crawl::extract::extract;
 use crate::crawl::spool::{CaptureSpool, CaptureStub};
-use crate::crawl::{CrawlPolicy, Source};
+use crate::crawl::{CrawlPolicy, Source, product_token};
 use ::url::Url;
 use rusqlite::{Connection, params};
 use serde::ser::SerializeSeq;
@@ -990,7 +990,7 @@ fn bounded_manifest<'a>(input: BoundedManifestInput<'a>) -> BoundedManifest<'a> 
         snapshot_id: Some(snapshot_id.into()),
         capture_selection_policy: CAPTURE_SELECTION_POLICY,
         user_agent: config.user_agent.clone(),
-        robots_user_agent: "Scout",
+        robots_user_agent: product_token(&config.user_agent).into(),
         policy: config.policy(),
         sources: config.sources.clone(),
         pages: ManifestPageStream { connection },
@@ -1020,7 +1020,7 @@ struct BoundedManifest<'a> {
     snapshot_id: Option<String>,
     capture_selection_policy: &'static str,
     user_agent: String,
-    robots_user_agent: &'static str,
+    robots_user_agent: String,
     policy: CrawlPolicy,
     sources: Vec<Source>,
     pages: ManifestPageStream<'a>,
@@ -1321,7 +1321,7 @@ pub(crate) fn write_incomplete_spooled(input: IncompleteSpoolRun<'_>) {
         snapshot_id: None,
         capture_selection_policy: CAPTURE_SELECTION_POLICY,
         user_agent: config.user_agent.clone(),
-        robots_user_agent: "Scout",
+        robots_user_agent: product_token(&config.user_agent).into(),
         policy: config.policy(),
         sources: config.sources.clone(),
         pages: IncompleteManifestPageStream {
@@ -1357,7 +1357,7 @@ struct IncompleteSpoolManifest<'a> {
     snapshot_id: Option<String>,
     capture_selection_policy: &'static str,
     user_agent: String,
-    robots_user_agent: &'static str,
+    robots_user_agent: String,
     policy: CrawlPolicy,
     sources: Vec<Source>,
     pages: IncompleteManifestPageStream<'a>,
