@@ -2,6 +2,7 @@
 
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -243,6 +244,23 @@ exit 0
                         self.assertEqual(actions, ["build", "activate"])
                 self.assertFalse((data / "distributed-local-ui/build.lock").exists())
                 self.assertFalse((data / "distributed-local-ui/build.pid").exists())
+
+    def test_ui_creates_and_repins_an_index_profile(self):
+        source = (ROOT / "scripts/distributed-local-ui.sh").read_text()
+        function = source[source.index("prepare_index_profile() {") :]
+        function = function[: function.index("\n}\n") + 3]
+        with tempfile.TemporaryDirectory() as directory:
+            for snapshot in ("snapshot-" + "a" * 64, "snapshot-" + "b" * 64):
+                result = subprocess.run(
+                    ["bash", "-euc", f'{function}\nprepare_index_profile "$1"', "ui", snapshot],
+                    env={"PATH": os.environ["PATH"], "ROOT": str(ROOT), "DATA_DIR": directory},
+                    input="y\n",
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+                profile = (Path(directory) / "config/index.toml").read_text()
+                self.assertIn(f'\nsnapshot_id = "{snapshot}"\n', profile)
 
 
 if __name__ == "__main__":

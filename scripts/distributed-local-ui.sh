@@ -240,11 +240,10 @@ choose_snapshot() {
 prepare_index_profile() {
   local snapshot=$1 profile template current created=0 answer matches
   profile="$DATA_DIR/config/index.toml"
-  template="$ROOT/data/configs/archive/index-real-model-10k-low-memory.toml"
+  template="$ROOT/data/eval/index-profile.toml"
   if [[ ! -f "$profile" ]]; then
     mkdir -p "$(dirname "$profile")"
     cp "$template" "$profile"
-    sed -i '' '/^model_name = /d' "$profile"
     created=1
     printf 'Created keyword build profile from %s\n' "${template##*/}"
   fi
@@ -265,7 +264,9 @@ prepare_index_profile() {
     else
       printf 'Pinning new profile to %s\n' "$snapshot"
     fi
-    sed -i '' "s/^snapshot_id = \".*\"$/snapshot_id = \"$snapshot\"/" "$profile"
+    # Not `sed -i`: it takes different arguments on macOS and Linux.
+    sed "s/^snapshot_id = \".*\"$/snapshot_id = \"$snapshot\"/" "$profile" >"$profile.new"
+    mv "$profile.new" "$profile"
   fi
 }
 
