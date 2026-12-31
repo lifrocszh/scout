@@ -1,6 +1,10 @@
 //! The reducer's own durable state, beside its capture spool: per-partition next offsets, the
 //! result events already applied, the run events seen, and the snapshot it sealed.
 //!
+//! One data directory can hold several runs' replicas, and the topics hold every run's records.
+//! A reducer skips other runs' records, so its offsets say nothing about them: every row,
+//! offsets included, belongs to one run.
+//!
 //! Offsets live here rather than in a Kafka consumer group so that "applied" and "offset
 //! advanced" are recorded in one SQLite transaction. The effect itself (body file and spool row)
 //! happens just before that transaction and is idempotent, so a crash in between only replays it.
@@ -34,11 +38,16 @@ impl ReducerState {
             .execute_batch(
                 "PRAGMA journal_mode = WAL;
                  PRAGMA synchronous = FULL;
-                 CREATE TABLE IF NOT EXISTS offsets (
+                 -- An earlier build kept one offset per partition for all runs. Nothing says
+                 -- which runs it covers, so drop it: each run reads the log again, and what it
+                 -- already applied is skipped by event ID.
+                 DROP TABLE IF EXISTS offsets;
+                 CREATE TABLE IF NOT EXISTS run_offsets (
+                     crawl_run_id TEXT NOT NULL,
                      topic TEXT NOT NULL,
                      partition INTEGER NOT NULL,
                      next_offset INTEGER NOT NULL,
-                     PRIMARY KEY (topic, partition)
+                     PRIMARY KEY (crawl_run_id, topic, partition)
                  ) WITHOUT ROWID;
                  CREATE TABLE IF NOT EXISTS applied_results (
                      event_id TEXT PRIMARY KEY,
@@ -64,11 +73,17 @@ impl ReducerState {
         Ok(Self { connection })
     }
 
-    pub(super) fn next_offset(&self, topic: &str, partition: i32) -> Result<i64, Error> {
+    pub(super) fn next_offset(
+        &self,
+        run_id: &str,
+        topic: &str,
+        partition: i32,
+    ) -> Result<i64, Error> {
         self.connection
             .query_row(
-                "SELECT next_offset FROM offsets WHERE topic = ?1 AND partition = ?2",
-                params![topic, partition],
+                "SELECT next_offset FROM run_offsets
+                 WHERE crawl_run_id = ?1 AND topic = ?2 AND partition = ?3",
+                params![run_id, topic, partition],
                 |row| row.get(0),
             )
             .optional()
@@ -89,9 +104,9 @@ impl ReducerState {
     }
 
     /// Move past a record without recording anything else (another run's, or a duplicate).
-    pub(super) fn skip(&mut self, at: Position<'_>) -> Result<(), Error> {
+    pub(super) fn skip(&mut self, at: Position<'_>, run_id: &str) -> Result<(), Error> {
         let tx = self.transaction()?;
-        advance(&tx, at)?;
+        advance(&tx, run_id, at)?;
         commit(tx)
     }
 
@@ -110,7 +125,7 @@ impl ReducerState {
             params![event_id, run_id, task_id],
         )
         .map_err(|error| Error::storage(format!("record applied result: {error}")))?;
-        advance(&tx, at)?;
+        advance(&tx, run_id, at)?;
         commit(tx)
     }
 
@@ -146,7 +161,7 @@ impl ReducerState {
                 )));
             }
         }
-        advance(&tx, at)?;
+        advance(&tx, run_id, at)?;
         commit(tx)?;
         Ok(inserted)
     }
@@ -229,12 +244,13 @@ impl ReducerState {
     }
 }
 
-fn advance(tx: &rusqlite::Transaction<'_>, at: Position<'_>) -> Result<(), Error> {
+fn advance(tx: &rusqlite::Transaction<'_>, run_id: &str, at: Position<'_>) -> Result<(), Error> {
     tx.execute(
-        "INSERT INTO offsets(topic, partition, next_offset) VALUES (?1, ?2, ?3)
-         ON CONFLICT (topic, partition) DO UPDATE
+        "INSERT INTO run_offsets(crawl_run_id, topic, partition, next_offset)
+         VALUES (?1, ?2, ?3, ?4)
+         ON CONFLICT (crawl_run_id, topic, partition) DO UPDATE
          SET next_offset = max(next_offset, excluded.next_offset)",
-        params![at.topic, at.partition, at.offset + 1],
+        params![run_id, at.topic, at.partition, at.offset + 1],
     )
     .map_err(|error| Error::storage(format!("advance reducer offset: {error}")))?;
     Ok(())
@@ -268,18 +284,70 @@ mod tests {
             partition: 1,
             offset,
         };
-        assert_eq!(state.next_offset("t", 1).unwrap(), 0);
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 0);
         state.record_result(at(4), "e1", "run-a", 1).unwrap();
-        assert_eq!(state.next_offset("t", 1).unwrap(), 5);
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 5);
         // A replay of an earlier offset never moves the offset back.
         state.record_result(at(2), "e1", "run-a", 1).unwrap();
-        assert_eq!(state.next_offset("t", 1).unwrap(), 5);
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 5);
         assert_eq!(state.applied_results("run-a").unwrap(), 1);
         assert!(state.is_applied("e1").unwrap());
 
         drop(state);
         let state = ReducerState::open(&dir).expect("reopen");
-        assert_eq!(state.next_offset("t", 1).unwrap(), 5);
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 5);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn each_run_keeps_its_own_offsets() {
+        let dir = temp_dir("runs");
+        let mut state = ReducerState::open(&dir).expect("open");
+        let at = |offset| Position {
+            topic: "t",
+            partition: 1,
+            offset,
+        };
+        // Run A's reducer reads the log to its end, past run B's record at offset 0.
+        state.skip(at(0), "run-a").unwrap();
+        state.record_result(at(1), "e1", "run-a", 1).unwrap();
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 2);
+        assert_eq!(state.next_offset("run-b", "t", 1).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn offsets_an_older_build_shared_between_runs_are_dropped() {
+        let dir = temp_dir("migrate");
+        let mut state = ReducerState::open(&dir).expect("open");
+        let at = Position {
+            topic: "t",
+            partition: 1,
+            offset: 4,
+        };
+        state.record_result(at, "e1", "run-a", 1).unwrap();
+        drop(state);
+        let old = Connection::open(dir.join("kafka-reducer.sqlite3")).unwrap();
+        old.execute_batch(
+            "DROP TABLE IF EXISTS run_offsets;
+             DROP TABLE IF EXISTS offsets;
+             CREATE TABLE offsets (
+                 topic TEXT NOT NULL,
+                 partition INTEGER NOT NULL,
+                 next_offset INTEGER NOT NULL,
+                 PRIMARY KEY (topic, partition)
+             ) WITHOUT ROWID;
+             INSERT INTO offsets VALUES ('t', 1, 5);",
+        )
+        .unwrap();
+        drop(old);
+
+        let state = ReducerState::open(&dir).expect("open the old file");
+        // Nothing says which run the offset covers, so every run reads the log again.
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 0);
+        assert_eq!(state.next_offset("run-b", "t", 1).unwrap(), 0);
+        // What was applied stays applied: reading it again only skips duplicates.
+        assert!(state.is_applied("e1").unwrap());
         let _ = std::fs::remove_dir_all(dir);
     }
 

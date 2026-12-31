@@ -3,12 +3,15 @@
 //! relay the outbox into Kafka, and rebuild the snapshot from Kafka alone, with the site switched
 //! off. The relay and the reducer are each crashed once in the window between their effect and
 //! their acknowledgement; the final replica must still equal the live snapshot exactly, with no
-//! capture lost or doubled.
+//! capture lost or doubled. A second test puts two runs in one log and one replica directory.
 //!
 //! Run: SCOUT_TEST_DATABASE_URL=postgres://... SCOUT_TEST_KAFKA_BOOTSTRAP=localhost:9092 \
 //!      cargo test --test kafka_log -- --ignored
 //! (scripts/ci/postgres-tests.sh kafka_log sets the database URL; CI runs it in `test-kafka`.)
+use rskafka::client::partition::{Compression, PartitionClient, UnknownTopicHandling};
+use rskafka::record::Record;
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{ErrorKind, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -186,6 +189,43 @@ struct Harness {
 }
 
 impl Harness {
+    /// One run over `site`, with its own files under `root`. Harnesses with the same `log_nonce`
+    /// share their topics.
+    fn new(
+        root: &Path,
+        database_url: &str,
+        bootstrap: &str,
+        log_nonce: u128,
+        run_nonce: u128,
+        site: &Site,
+    ) -> Self {
+        fs::create_dir_all(root).expect("create run root");
+        let config = root.join("sources.toml");
+        fs::write(
+            &config,
+            format!(
+                "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\n\
+                 user_agent = \"Scout-Test/1 (+https://example.invalid/scout)\"\npage_target = 50\n\
+                 min_content_chars = 20\nglobal_concurrency = 2\norigin_concurrency = 2\n\
+                 min_start_spacing_ms = 0\nrequest_timeout_seconds = 5\nmax_attempts = 1\n\
+                 retry_backoff_ms = 1\nretry_max_delay_ms = 1\nmax_total_attempts = 40\n\
+                 max_duration_seconds = 60\nrobots_cache_seconds = 60\nmax_frontier = 50\n\n\
+                 [[sources]]\nsource_id = \"fixture\"\nseeds = [\"{origin}/\"]\n\
+                 allowed_origins = [\"{origin}\"]\npath_prefixes = [\"/\"]\n",
+                origin = site.origin
+            ),
+        )
+        .expect("write sources config");
+        Self {
+            root: root.to_owned(),
+            database_url: database_url.to_owned(),
+            bootstrap: bootstrap.to_owned(),
+            run_id: format!("run-{run_nonce:064x}"),
+            topic_prefix: format!("scout-test-{log_nonce:x}"),
+            config,
+        }
+    }
+
     fn live(&self) -> PathBuf {
         self.root.join("live")
     }
@@ -389,6 +429,50 @@ fn assert_crashed(output: &Output, what: &str) {
     );
 }
 
+/// The test's own view of the log, for what no Scout command does to it.
+struct Broker {
+    runtime: tokio::runtime::Runtime,
+    client: rskafka::client::Client,
+}
+
+impl Broker {
+    fn connect(bootstrap: &str) -> Self {
+        let runtime = tokio::runtime::Runtime::new().expect("start runtime");
+        let client = runtime
+            .block_on(rskafka::client::ClientBuilder::new(vec![bootstrap.to_owned()]).build())
+            .expect("connect to Kafka");
+        Self { runtime, client }
+    }
+
+    fn partition(&self, topic: &str, partition: i32) -> PartitionClient {
+        self.runtime
+            .block_on(
+                self.client
+                    .partition_client(topic, partition, UnknownTopicHandling::Retry),
+            )
+            .expect("open partition")
+    }
+
+    /// Append a record of `run_id` that no reducer can decode.
+    fn produce_undecodable(&self, topic: &str, run_id: &str) {
+        let record = Record {
+            key: Some(run_id.as_bytes().to_vec()),
+            value: Some(b"{".to_vec()),
+            headers: BTreeMap::from([
+                ("scout-schema".to_owned(), b"scout.kafka.later.v9".to_vec()),
+                ("scout-crawl-run-id".to_owned(), run_id.as_bytes().to_vec()),
+            ]),
+            timestamp: chrono::Utc::now(),
+        };
+        self.runtime
+            .block_on(
+                self.partition(topic, 0)
+                    .produce(vec![record], Compression::NoCompression),
+            )
+            .expect("produce an undecodable record");
+    }
+}
+
 fn snapshot_files(data_dir: &Path, snapshot_id: &str) -> Vec<(String, Vec<u8>)> {
     ["pages.jsonl", "aliases.jsonl", "passages.jsonl"]
         .into_iter()
@@ -413,30 +497,7 @@ fn replica_from_kafka_matches_live_snapshot_across_relay_and_reducer_crashes() {
     let root = std::env::temp_dir().join(format!("scout-kafka-log-{}-{nonce}", std::process::id()));
     fs::create_dir_all(&root).expect("create test root");
     let mut site = Site::start();
-    let config = root.join("sources.toml");
-    fs::write(
-        &config,
-        format!(
-            "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\n\
-             user_agent = \"Scout-Test/1 (+https://example.invalid/scout)\"\npage_target = 50\n\
-             min_content_chars = 20\nglobal_concurrency = 2\norigin_concurrency = 2\n\
-             min_start_spacing_ms = 0\nrequest_timeout_seconds = 5\nmax_attempts = 1\n\
-             retry_backoff_ms = 1\nretry_max_delay_ms = 1\nmax_total_attempts = 40\n\
-             max_duration_seconds = 60\nrobots_cache_seconds = 60\nmax_frontier = 50\n\n\
-             [[sources]]\nsource_id = \"fixture\"\nseeds = [\"{origin}/\"]\n\
-             allowed_origins = [\"{origin}\"]\npath_prefixes = [\"/\"]\n",
-            origin = site.origin
-        ),
-    )
-    .expect("write sources config");
-    let harness = Harness {
-        root: root.clone(),
-        database_url: database_url.clone(),
-        bootstrap,
-        run_id: format!("run-{nonce:064x}"),
-        topic_prefix: format!("scout-test-{nonce:x}"),
-        config,
-    };
+    let harness = Harness::new(&root, &database_url, &bootstrap, nonce, nonce, &site);
 
     // The live path: crawl, then seal and publish the snapshot (its outbox event is the run's last).
     harness.crawl();
@@ -529,6 +590,58 @@ fn replica_from_kafka_matches_live_snapshot_across_relay_and_reducer_crashes() {
     let _ = database.execute(
         "DELETE FROM scout_crawl_runs WHERE crawl_run_id = $1",
         &[&harness.run_id],
+    );
+    let _ = fs::remove_dir_all(&root);
+}
+
+/// Every run shares the topics, and Compose keeps the replica directory when the run ID changes:
+/// what one run's reducer read must not hide the next run's records.
+#[test]
+#[ignore = "requires PostgreSQL in SCOUT_TEST_DATABASE_URL and Kafka in SCOUT_TEST_KAFKA_BOOTSTRAP"]
+fn runs_sharing_the_log_and_a_replica_directory_are_each_rebuilt() {
+    let database_url = std::env::var("SCOUT_TEST_DATABASE_URL")
+        .expect("set SCOUT_TEST_DATABASE_URL to a disposable PostgreSQL database");
+    let bootstrap = std::env::var("SCOUT_TEST_KAFKA_BOOTSTRAP")
+        .expect("set SCOUT_TEST_KAFKA_BOOTSTRAP to a Kafka broker, e.g. localhost:9092");
+    let nonce = nonce();
+    let root =
+        std::env::temp_dir().join(format!("scout-kafka-runs-{}-{nonce}", std::process::id()));
+    let sites = [Site::start(), Site::start()];
+    let [first, second] = [0, 1].map(|index| {
+        let harness = Harness::new(
+            &root.join(format!("run-{index}")),
+            &database_url,
+            &bootstrap,
+            nonce,
+            nonce + index as u128,
+            &sites[index],
+        );
+        harness.crawl();
+        harness
+    });
+    let snapshots = [&first, &second].map(|harness| {
+        let snapshot = harness.materialize_live();
+        summary(&harness.relay(true, None), "relay --follow");
+        snapshot
+    });
+    // A third run's records in a schema this build does not know stop neither reducer.
+    let broker = Broker::connect(&bootstrap);
+    for topic in ["crawl-results", "crawl-events"] {
+        broker.produce_undecodable(&format!("{}.{topic}", first.topic_prefix), "run-later");
+    }
+
+    let replica = root.join("replica");
+    for (harness, snapshot) in [&first, &second].into_iter().zip(&snapshots) {
+        let reduced = summary(&harness.reduce(&replica, false, None), "reduce");
+        assert_eq!(reduced["parity"], true, "{reduced}");
+        assert_eq!(reduced["replica_snapshot_id"], snapshot.as_str());
+        assert_eq!(reduced["results_applied"], 6, "{reduced}");
+    }
+
+    let mut database = postgres::Client::connect(&database_url, postgres::NoTls).expect("connect");
+    let _ = database.execute(
+        "DELETE FROM scout_crawl_runs WHERE crawl_run_id = ANY($1)",
+        &[&vec![&first.run_id, &second.run_id]],
     );
     let _ = fs::remove_dir_all(&root);
 }

@@ -87,12 +87,12 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
         ..ReduceSummary::default()
     };
     let mut applied_here = 0;
-    refresh_lag(&mut log, &state, &partitions)?;
+    refresh_lag(&mut log, &state, options.run_id, &partitions)?;
     let mut last_lag_refresh = Instant::now();
     loop {
         let mut read_any = false;
         for (topic, partition) in &partitions {
-            let next = state.next_offset(topic, *partition)?;
+            let next = state.next_offset(options.run_id, topic, *partition)?;
             if stop_at
                 .get(&(topic.clone(), *partition))
                 .is_some_and(|end| next >= *end)
@@ -107,7 +107,7 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
                 // While one partition's batch is applied (slowly, in the backpressure demo), the
                 // others' gauges would keep the value from their last fetch.
                 if last_lag_refresh.elapsed() >= LAG_REFRESH {
-                    refresh_lag(&mut log, &state, &partitions)?;
+                    refresh_lag(&mut log, &state, options.run_id, &partitions)?;
                     last_lag_refresh = Instant::now();
                 }
                 let after = fetched.offset + 1;
@@ -146,7 +146,7 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
         } else {
             let mut drained = true;
             for ((topic, partition), end) in &stop_at {
-                drained &= state.next_offset(topic, *partition)? >= *end;
+                drained &= state.next_offset(options.run_id, topic, *partition)? >= *end;
             }
             drained
         };
@@ -166,10 +166,12 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
 fn refresh_lag(
     log: &mut Log,
     state: &ReducerState,
+    run_id: &str,
     partitions: &[(String, i32)],
 ) -> Result<(), Error> {
     for (topic, partition) in partitions {
-        let lag = log.high_watermark(topic, *partition)? - state.next_offset(topic, *partition)?;
+        let lag = log.high_watermark(topic, *partition)?
+            - state.next_offset(run_id, topic, *partition)?;
         KAFKA_CONSUMER_LAG.set(&[topic, &partition.to_string()], lag.max(0) as f64);
     }
     Ok(())
@@ -228,13 +230,13 @@ fn apply_result(
     if crawl_run_id(&fetched.record).map_err(|error| undecodable(at, &error))? != options.run_id {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "other_run"]);
         summary.other_run_records += 1;
-        return state.skip(at);
+        return state.skip(at, options.run_id);
     }
     let record = ResultRecord::decode(fetched.record).map_err(|error| undecodable(at, &error))?;
     if state.is_applied(&record.event_id)? {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "duplicate"]);
         summary.duplicate_results_skipped += 1;
-        return state.skip(at);
+        return state.skip(at, options.run_id);
     }
     write_body(crawl_dir, &record.capture.body_hash, &record.body)?;
     spool.insert_capture(&record.capture, &capture_selection_key(&record.capture))?;
@@ -259,7 +261,7 @@ fn apply_event(
     if crawl_run_id(&fetched.record).map_err(|error| undecodable(at, &error))? != options.run_id {
         KAFKA_CONSUMED_RECORDS.inc(&[at.topic, "other_run"]);
         summary.other_run_records += 1;
-        return state.skip(at);
+        return state.skip(at, options.run_id);
     }
     let record = EventRecord::decode(fetched.record).map_err(|error| undecodable(at, &error))?;
     let inserted = state.record_event(
@@ -532,7 +534,12 @@ mod tests {
                 );
             }
             assert_eq!(summary.other_run_records, 2);
-            assert_eq!(state.next_offset(&options.topics.events, 0).unwrap(), 1);
+            assert_eq!(
+                state
+                    .next_offset(options.run_id, &options.topics.events, 0)
+                    .unwrap(),
+                1
+            );
         });
     }
 }
