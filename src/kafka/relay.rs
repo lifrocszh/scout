@@ -63,10 +63,14 @@ pub(super) fn relay(options: &RelayOptions<'_>) -> Result<RelaySummary, Error> {
     'poll: loop {
         let pending = outbox.unrelayed_event_count(options.run_id, options.consumer_id)?;
         KAFKA_RELAY_PENDING_EVENTS.set(&[], pending as f64);
-        let batch = outbox.unrelayed_events(options.run_id, options.consumer_id, BATCH)?;
+        let (batch, last) = read_outbox(
+            &mut outbox,
+            |outbox| outbox.snapshot_published(options.run_id),
+            |outbox| outbox.unrelayed_events(options.run_id, options.consumer_id, BATCH),
+        )?;
         if batch.is_empty() {
             // Following ends once the run's last event, its published snapshot, is in Kafka.
-            if !options.follow || outbox.snapshot_published(options.run_id)? {
+            if !options.follow || last {
                 break;
             }
             thread::sleep(options.poll_interval);
@@ -112,6 +116,17 @@ pub(super) fn relay(options: &RelayOptions<'_>) -> Result<RelaySummary, Error> {
     summary.pending_events = outbox.unrelayed_event_count(options.run_id, options.consumer_id)?;
     KAFKA_RELAY_PENDING_EVENTS.set(&[], summary.pending_events as f64);
     Ok(summary)
+}
+
+/// Read the next batch, and whether an empty one is the end of the run. The snapshot event can
+/// commit between the two queries, so ask for it first: once it is there, the batch has it.
+fn read_outbox<O, T>(
+    outbox: &mut O,
+    snapshot_published: impl FnOnce(&mut O) -> Result<bool, Error>,
+    unrelayed: impl FnOnce(&mut O) -> Result<Vec<T>, Error>,
+) -> Result<(Vec<T>, bool), Error> {
+    let published = snapshot_published(outbox)?;
+    Ok((unrelayed(outbox)?, published))
 }
 
 /// Write one outbox event (and, for a capture, its result first); return the result count.
@@ -165,4 +180,34 @@ fn read_body(crawl_dir: &Path, sha256: &str) -> Result<Vec<u8>, Error> {
     let path: PathBuf = crawl_dir.join("bodies").join(sha256);
     fs::read(&path)
         .map_err(|error| Error::storage(format!("read body {}: {error}", path.display())))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_snapshot_published_between_the_two_reads_is_not_taken_for_relayed() {
+        // The run's last event commits right after the first of the two queries.
+        struct Outbox {
+            queries: usize,
+        }
+        let mut outbox = Outbox { queries: 0 };
+        let published = |outbox: &mut Outbox| {
+            outbox.queries += 1;
+            Ok(outbox.queries > 1)
+        };
+        let unrelayed = |outbox: &mut Outbox| {
+            outbox.queries += 1;
+            Ok(vec![
+                "corpus_snapshot_published";
+                usize::from(outbox.queries > 1)
+            ])
+        };
+        let (batch, last) = read_outbox(&mut outbox, published, unrelayed).unwrap();
+        assert!(
+            !(batch.is_empty() && last),
+            "the relay would exit with the final event pending"
+        );
+    }
 }
