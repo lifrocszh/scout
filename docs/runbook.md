@@ -218,7 +218,7 @@ Workers cannot reach the coordinator at all.
 Compose `obs` profile loads it (they show on Prometheus's Alerts page, http://127.0.0.1:9090/alerts);
 for Kubernetes mount it next to `prometheus-k8s.yml` ([kubernetes.md](kubernetes.md#metrics)). Scout
 ships no Alertmanager: add an `alerting:` block to the Prometheus config to be notified. The rules use
-only the metrics listed in the README and the `up` series of the scrape jobs.
+only the metrics listed in [observability.md](observability.md) and the `up` series of the scrape jobs.
 
 | Alert | Severity | Fires when |
 | --- | --- | --- |

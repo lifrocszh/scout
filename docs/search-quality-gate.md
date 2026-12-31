@@ -43,7 +43,7 @@ flag lets `scout evaluate` accept one judge, and is meant for this fixture only;
 still need two judges or an owner-reviewed LLM reviewer.
 
 Queries are plain text, so any text works in `queries.jsonl`, `::` and quotes included (see
-"Keyword queries" in the README). Quoted phrases are the one syntax; they change the ranking, so
+[Keyword queries](usage.md#keyword-queries)). Quoted phrases are the one syntax; they change the ranking, so
 leave them out unless a query is meant to test one.
 
 ## Updating the baseline on purpose

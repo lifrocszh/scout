@@ -1,7 +1,7 @@
 # Design notes: leases, the Postgres frontier, and delivery guarantees
 
 Four trade-offs behind the crawl pipeline. The picture is in the
-[README](../README.md#how-it-fits-together); what each component owns and the crawl flow are in
+[README](../README.md#how-it-works); what each component owns and the crawl flow are in
 [ADR 0002](adr/0002-coordinator-led-distributed-crawling.md). This page covers why it is built
 this way, what it costs, and what is not built yet.
 

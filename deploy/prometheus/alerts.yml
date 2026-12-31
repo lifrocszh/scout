@@ -1,5 +1,5 @@
-# Prometheus alert rules for Scout. Every rule uses only metrics Scout exports (README.md,
-# "Observability") and the `up` series of the scrape jobs named in prometheus.yml and
+# Prometheus alert rules for Scout. Every rule uses only metrics Scout exports
+# (docs/observability.md) and the `up` series of the scrape jobs named in prometheus.yml and
 # prometheus-k8s.yml, so one file serves Compose and Kubernetes.
 #
 #   Compose: the `obs` profile mounts this file next to prometheus.yml (compose.yaml).

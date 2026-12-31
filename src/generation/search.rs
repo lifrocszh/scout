@@ -171,7 +171,7 @@ fn within_source(query: Box<dyn Query>, field: Field, source: &str) -> Box<dyn Q
 /// Builds the keyword query for user text. The text is plain text, never Tantivy's query language:
 /// syntax characters, `field:` prefixes and the words `AND`, `OR`, `NOT` and `IN` are searched for
 /// like any other word, so no input is a syntax error. Only double quotes keep a meaning, to mark
-/// a phrase (see "Keyword queries" in the README).
+/// a phrase (see "Keyword queries" in docs/usage.md).
 fn keyword_query(parser: &QueryParser, text: &str) -> Box<dyn Query> {
     // A quoted literal cannot be a syntax error. The strict parser still rejects one input: text
     // whose literals all analyze to no terms (`+ :`) counts as "only excluding terms". The

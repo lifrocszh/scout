@@ -1,6 +1,6 @@
 # Same crawl as sources.fixture.toml, with 2 s between request starts, so the
 # crawl takes about half a minute instead of a few seconds. For watching the
-# Grafana dashboard fill in live (README, "Observability"):
+# Grafana dashboard fill in live (docs/observability.md):
 #   SCOUT_SOURCES_CONFIG_FILE=./docker/sources.fixture-slow.toml docker compose --profile obs up
 # The run ID is fixed, so start from fresh volumes: docker compose down -v.
 schema_version = "scout.sources.v1"
