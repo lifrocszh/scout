@@ -37,6 +37,10 @@ This seals and validates the Corpus snapshot, then writes
 `corpus_snapshot_published`. If the filesystem seal succeeds but database
 publication fails, rerun the same materialization command to reconcile it.
 
+A recrawl that finds nothing changed gets the snapshot ID of the earlier run. It
+reuses that sealed snapshot and publishes its own event for it, so the `run_id`
+inside `snapshot-manifest.json` can name an earlier run than the event does.
+
 Delivery is at least once. If the process stops after flushing an event but
 before its checkpoint commits, the next invocation can print that event again.
 Downstream writers should deduplicate by `event_id`. Reuse the same command to

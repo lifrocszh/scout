@@ -1099,12 +1099,14 @@ fn publish_sealed_snapshot(
     let snapshot_manifest: StoredSnapshotManifest =
         serde_json::from_slice(&snapshot_manifest_bytes)
             .map_err(|error| Error::invalid(format!("parse sealed Corpus manifest: {error}")))?;
+    // An unchanged recrawl reuses the snapshot, which still names the run that first sealed it.
+    let sealed_by_this_run = snapshot_manifest.run_id == source_run_id;
     if snapshot_manifest.schema_version != SNAPSHOT_SCHEMA
         || snapshot_manifest.snapshot_id != snapshot_id
         || snapshot_manifest.status != "complete"
-        || snapshot_manifest.run_id != source_run_id
         || snapshot_manifest.source_config_sha256 != config.digest
-        || snapshot_manifest.crawl_manifest_sha256 != crawl_manifest.manifest_sha256
+        || (sealed_by_this_run
+            && snapshot_manifest.crawl_manifest_sha256 != crawl_manifest.manifest_sha256)
         || snapshot_manifest.created_at_utc.trim().is_empty()
         || snapshot_manifest.page_count != crawl_manifest.summary.page_count
         || snapshot_manifest.alias_count != crawl_manifest.summary.alias_count
@@ -1140,7 +1142,7 @@ fn publish_sealed_snapshot(
             let _published = frontier.publish_snapshot_if_registered(SealedSnapshot {
                 crawl_run_id: source_run_id.to_owned(),
                 snapshot_id: snapshot_id.to_owned(),
-                published_at_utc: snapshot_manifest.created_at_utc,
+                published_at_utc: crawl_manifest.completed_at_utc,
                 snapshot_manifest_sha256: sha256_hex(&snapshot_manifest_bytes),
                 snapshot_manifest_bytes: snapshot_manifest_bytes.len() as u64,
                 crawl_manifest_sha256,

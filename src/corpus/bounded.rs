@@ -342,6 +342,16 @@ pub(crate) fn materialize_spooled(
         .and_then(|_| snapshot_identity.flush())
         .map_err(|error| Error::storage(format!("finish snapshot identity: {error}")))?;
     let snapshot_id = format!("snapshot-{}", snapshot_identity.finish());
+    let final_dir = corpora.join(&snapshot_id);
+    let already_sealed = is_already_sealed(
+        &final_dir,
+        &snapshot_id,
+        [
+            ("pages.jsonl", &pages_jsonl_sha256),
+            ("aliases.jsonl", &aliases_jsonl_sha256),
+            ("passages.jsonl", &passages_jsonl_sha256),
+        ],
+    )?;
 
     let mut manifest = bounded_manifest(BoundedManifestInput {
         connection: &connection,
@@ -384,15 +394,12 @@ pub(crate) fn materialize_spooled(
     near_duplicates
         .finish(run_id, &snapshot_id)
         .write(crawl_dir)?;
-    let final_dir = corpora.join(&snapshot_id);
-    if final_dir.exists() {
-        return Err(Error::storage(format!(
-            "snapshot already exists: {}",
-            final_dir.display()
-        )));
+    if already_sealed {
+        fs::remove_dir_all(&staging)
+    } else {
+        fs::rename(&staging, &final_dir)
     }
-    fs::rename(&staging, &final_dir)
-        .map_err(|error| Error::storage(format!("seal snapshot: {error}")))?;
+    .map_err(|error| Error::storage(format!("seal snapshot: {error}")))?;
     Ok(SnapshotResult {
         id: snapshot_id,
         pages: page_count,
@@ -503,12 +510,15 @@ pub(crate) fn seal_existing_materialized_spool(
     }
     let snapshot_id = format!("snapshot-{}", snapshot_identity.finish());
     let final_dir = data_dir.join("corpora").join(&snapshot_id);
-    if final_dir.exists() {
-        return Err(Error::storage(format!(
-            "snapshot already exists: {}",
-            final_dir.display()
-        )));
-    }
+    let already_sealed = is_already_sealed(
+        &final_dir,
+        &snapshot_id,
+        [
+            ("pages.jsonl", &pages_jsonl_sha256),
+            ("aliases.jsonl", &aliases_jsonl_sha256),
+            ("passages.jsonl", &passages_jsonl_sha256),
+        ],
+    )?;
 
     let mut manifest = bounded_manifest(BoundedManifestInput {
         connection: &connection,
@@ -550,13 +560,51 @@ pub(crate) fn seal_existing_materialized_spool(
         &corpus_dir.join("snapshot-manifest.json"),
         &snapshot_manifest,
     )?;
-    fs::rename(corpus_dir, &final_dir)
-        .map_err(|error| Error::storage(format!("seal recovered snapshot: {error}")))?;
+    if already_sealed {
+        fs::remove_dir_all(corpus_dir)
+    } else {
+        fs::rename(corpus_dir, &final_dir)
+    }
+    .map_err(|error| Error::storage(format!("seal recovered snapshot: {error}")))?;
     Ok(SnapshotResult {
         id: snapshot_id,
         pages: page_count,
         aliases: alias_count,
     })
+}
+
+/// Whether an earlier run already sealed this snapshot, as an unchanged recrawl finds. The snapshot
+/// ID does not cover the Aliases, and files can be damaged, so the contents must match as well.
+fn is_already_sealed(
+    sealed: &Path,
+    snapshot_id: &str,
+    jsonl_sha256: [(&str, &String); 3],
+) -> Result<bool, Error> {
+    if !sealed.exists() {
+        return Ok(false);
+    }
+    let differs = |name: &str| {
+        Error::storage(format!(
+            "snapshot {} already exists with different contents in {name}",
+            sealed.display()
+        ))
+    };
+    let failed = |error| Error::storage(format!("read {}: {error}", sealed.display()));
+    let manifest = fs::read(sealed.join("snapshot-manifest.json")).map_err(failed)?;
+    if !serde_json::from_slice::<StoredSnapshotManifest>(&manifest)
+        .is_ok_and(|manifest| manifest.snapshot_id == snapshot_id && manifest.status == "complete")
+    {
+        return Err(differs("snapshot-manifest.json"));
+    }
+    for (name, expected) in jsonl_sha256 {
+        let mut contents = DigestWriter::new(io::sink());
+        let mut file = File::open(sealed.join(name)).map_err(failed)?;
+        io::copy(&mut file, &mut contents).map_err(failed)?;
+        if contents.finish() != *expected {
+            return Err(differs(name));
+        }
+    }
+    Ok(true)
 }
 
 fn validate_existing_materialized_records(

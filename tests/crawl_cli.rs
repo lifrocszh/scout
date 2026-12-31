@@ -150,12 +150,16 @@ fn status_response(stream: &mut TcpStream, status: &str, headers: &str, body: &[
 }
 
 fn fixture_server() -> (String, JoinHandle<Vec<String>>) {
+    fixture_server_for(2)
+}
+
+fn fixture_server_for(request_count: usize) -> (String, JoinHandle<Vec<String>>) {
     let listener = TcpListener::bind(("127.0.0.1", 0)).expect("bind fixture server");
     let origin = format!("http://{}", listener.local_addr().expect("server address"));
     let handle = thread::spawn(move || {
         let page = br#"<!doctype html><html><head><title>Fixture page</title></head><body><nav>Skip me</nav><main><h1>Fixture page</h1><p>Scout captures useful server rendered documentation content from an explicitly allowlisted fixture source. This paragraph is long enough to satisfy the page admission quality gate and remains stable across repeated crawls. It also gives the bounded crawler enough representative prose to verify deterministic capture, hashing, and snapshot publication without relying on live documentation.</p></main></body></html>"#;
         let mut requests = Vec::new();
-        for _ in 0..2 {
+        for _ in 0..request_count {
             let (mut stream, _) = listener.accept().expect("accept fixture request");
             let request = read_request(&mut stream);
             if request.starts_with("GET /robots.txt ") {
@@ -1407,5 +1411,115 @@ fn prune_refuses_to_guess_which_generation_is_active() {
     }
     scout_ok(&data_dir, &["index", "prune"]);
     assert!(!data_dir.join("generations").join(&generations[0]).exists());
+    fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+#[test]
+fn an_unchanged_recrawl_reuses_the_sealed_snapshot() {
+    let data_dir = temp_dir("recrawl");
+    let (origin, server) = fixture_server_for(6);
+    let config = write_config(&data_dir, &origin, "");
+    let config = config.to_str().expect("config path");
+    let crawl = || {
+        let output = scout(&data_dir, &["crawl", "--config", config]);
+        assert!(
+            output.status.success(),
+            "crawl failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        String::from_utf8_lossy(&output.stdout).into_owned()
+    };
+    let field = |stdout: &str, name: &str| {
+        stdout
+            .split_whitespace()
+            .find_map(|word| word.strip_prefix(&format!("{name}=")))
+            .unwrap_or_else(|| panic!("no {name} in {stdout:?}"))
+            .to_owned()
+    };
+    let first = crawl();
+    let snapshot_id = field(&first, "snapshot_id");
+    let snapshot_dir = data_dir.join("corpora").join(&snapshot_id);
+    let sealed = fs::read(snapshot_dir.join("snapshot-manifest.json")).expect("read snapshot");
+
+    let second = crawl();
+    let second_run = field(&second, "run_id");
+    assert_ne!(field(&first, "run_id"), second_run);
+    assert_eq!(field(&second, "snapshot_id"), snapshot_id);
+    // The snapshot still belongs to the run that sealed it, and no staged copy is left.
+    assert_eq!(
+        fs::read(snapshot_dir.join("snapshot-manifest.json")).expect("read snapshot"),
+        sealed
+    );
+    assert_eq!(
+        find_single_child(&data_dir, "corpora"),
+        snapshot_dir,
+        "a staged copy was left behind"
+    );
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(
+            data_dir
+                .join("crawls")
+                .join(&second_run)
+                .join("crawl-manifest.json"),
+        )
+        .expect("read second Crawl manifest"),
+    )
+    .expect("parse second Crawl manifest");
+    assert_eq!(manifest["status"], "complete");
+    assert_eq!(manifest["snapshot_id"], snapshot_id);
+
+    // A distributed Crawl is materialized and published by a separate command, which expects the
+    // run's log to end where the coordinator stops writing. Every path through it accepts the
+    // snapshot the first run sealed: a repeated publication, a first materialization, and one that
+    // continues from files an interrupted attempt left behind.
+    let log = data_dir.join("logs").join(format!("{second_run}.jsonl"));
+    let events = fs::read_to_string(&log).expect("read second Crawl log");
+    let reported = events
+        .lines()
+        .take_while(|line| !line.contains("\"crawl.completed\""))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    fs::write(&log, reported).expect("end the log at the coordinator's last event");
+    let materialize = [
+        "crawl",
+        "--config",
+        config,
+        "--materialize-spool",
+        &second_run,
+    ];
+    let crawl_manifest = data_dir
+        .join("crawls")
+        .join(&second_run)
+        .join("crawl-manifest.json");
+    scout_ok(&data_dir, &materialize);
+    fs::remove_file(&crawl_manifest).expect("forget the materialization");
+    scout_ok(&data_dir, &materialize);
+    fs::remove_file(&crawl_manifest).expect("forget the materialization");
+    let interrupted = data_dir
+        .join("corpora")
+        .join(format!(".interrupted-{second_run}"));
+    fs::create_dir(&interrupted).expect("create interrupted materialization");
+    for file in ["pages.jsonl", "aliases.jsonl", "passages.jsonl"] {
+        fs::copy(snapshot_dir.join(file), interrupted.join(file)).expect("copy staged records");
+    }
+    scout_ok(&data_dir, &materialize);
+    assert!(crawl_manifest.is_file());
+    assert_eq!(find_single_child(&data_dir, "corpora"), snapshot_dir);
+
+    // A snapshot that no longer holds these contents is neither reused nor replaced.
+    fs::write(snapshot_dir.join("aliases.jsonl"), b"{}\n").expect("change sealed Aliases");
+    let conflicting = scout(&data_dir, &["crawl", "--config", config]);
+    server.join().expect("join fixture server");
+    assert!(!conflicting.status.success());
+    let stderr = String::from_utf8_lossy(&conflicting.stderr);
+    assert!(
+        stderr.contains("already exists with different contents in aliases.jsonl"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        fs::read(snapshot_dir.join("aliases.jsonl")).expect("read sealed Aliases"),
+        b"{}\n"
+    );
+    assert!(!scout(&data_dir, &materialize).status.success());
     fs::remove_dir_all(data_dir).expect("cleanup");
 }
