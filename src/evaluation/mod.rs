@@ -391,6 +391,24 @@ pub(crate) fn normalize_evaluation_judgments(
     ))
 }
 
+/// The metrics count every ranked useful Page, so a repeated one would lift them above 1.
+fn reject_repeated_pages(ranking: &EvaluationRanking) -> Result<(), Error> {
+    for (mode, page_ids) in [
+        ("keyword", &ranking.keyword),
+        ("semantic", &ranking.semantic),
+        ("hybrid", &ranking.hybrid),
+    ] {
+        let mut seen = HashSet::new();
+        if !page_ids.iter().all(|page_id| seen.insert(page_id)) {
+            return Err(Error::invalid(format!(
+                "rankings.jsonl: {} repeats a Page in its {mode} ranking",
+                ranking.query_id
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn evaluate_package(package: &Path, data_dir: &Path, run_id: &str) -> Result<Value, Error> {
     let metadata = load_evaluation_metadata(package)?;
     let metadata_bytes = fs::read(package.join("metadata.json"))
@@ -417,6 +435,7 @@ fn evaluate_package(package: &Path, data_dir: &Path, run_id: &str) -> Result<Val
         parse_jsonl::<EvaluationRanking>(ranking_bytes, "rankings.jsonl")?
             .into_iter()
             .try_fold(HashMap::new(), |mut rankings, ranking| {
+                reject_repeated_pages(&ranking)?;
                 if rankings.insert(ranking.query_id.clone(), ranking).is_some() {
                     return Err(Error::invalid(
                         "rankings.jsonl contains duplicate query IDs",

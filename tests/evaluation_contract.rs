@@ -358,3 +358,40 @@ fn evaluation_contract_accepts_a_single_judge_for_fixture_by_construction_labels
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+#[test]
+fn evaluation_contract_rejects_rankings_that_repeat_a_page() {
+    for mode in ["keyword", "semantic", "hybrid"] {
+        let data_dir = TempDir::new("evaluation-contract-repeated-page");
+        let package = write_evaluation_package(data_dir.path(), EvaluationCase::Baseline);
+        let path = package.join("rankings.jsonl");
+        let mut rankings = fs::read_to_string(&path)
+            .expect("read rankings")
+            .lines()
+            .map(|line| serde_json::from_str::<Value>(line).expect("parse ranking"))
+            .collect::<Vec<_>>();
+        let page = rankings[0][mode][0].clone();
+        rankings[0][mode] = json!([page, "another-page", page]);
+        write_jsonl(&path, &rankings);
+
+        let output = run_scout(
+            data_dir.path(),
+            &[
+                "evaluate".into(),
+                "--package".into(),
+                package.display().to_string(),
+            ],
+        );
+
+        assert!(
+            !output.status.success(),
+            "a repeated Page was accepted: {}",
+            evaluation_report(data_dir.path())["metrics"][mode]
+        );
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.contains(&format!("repeats a Page in its {mode} ranking")),
+            "stderr: {stderr}"
+        );
+    }
+}
