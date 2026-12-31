@@ -1,6 +1,9 @@
 use crate::error::Error;
 use ::url::{Position, Url};
 
+/// Longest URL that a crawl keeps; the coordinator rejects longer ones.
+pub(crate) const MAX_URL_BYTES: usize = 8192;
+
 pub(crate) fn normalize_url(mut url: Url) -> Result<String, String> {
     if !matches!(url.scheme(), "http" | "https") {
         return Err("non_http_url".into());

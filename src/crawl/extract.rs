@@ -1,9 +1,14 @@
 use super::{ContentBlock, Extracted};
 use crate::storage::sha256_hex;
-use crate::url::normalize_url;
+use crate::url::{MAX_URL_BYTES, normalize_url};
 use ::url::Url;
 use scraper::{ElementRef, Html, Selector};
 use std::collections::BTreeSet;
+
+/// Links kept from one page. An ordinary page stays far below both; they stop a small page from
+/// filling memory with links that a long `<base href>` repeats.
+const MAX_LINKS: usize = 100_000;
+const MAX_LINK_BYTES: usize = 16 * 1024 * 1024;
 
 pub(crate) fn extract(html: &str, page_url: &Url, minimum: usize) -> Result<Extracted, String> {
     let document = Html::parse_document(html);
@@ -39,6 +44,9 @@ pub(crate) fn extract(html: &str, page_url: &Url, minimum: usize) -> Result<Extr
         let (identity, content) = block_representation(&blocks);
         let link_selector = Selector::parse("a[href]").expect("valid selector");
         let mut links = BTreeSet::new();
+        let mut link_bytes = 0;
+        // A relative link repeats the base, so with an over-long one only absolute links are kept.
+        let link_base = (base_url.as_str().len() <= MAX_URL_BYTES).then_some(&base_url);
         for element in scope.select(&link_selector) {
             if hidden(element) {
                 continue;
@@ -46,13 +54,20 @@ pub(crate) fn extract(html: &str, page_url: &Url, minimum: usize) -> Result<Extr
             let Some(href) = element.attr("href") else {
                 continue;
             };
-            if let Some(url) = base_url
-                .join(href)
+            let Some(url) = Url::options()
+                .base_url(link_base)
+                .parse(href)
                 .ok()
                 .and_then(|url| normalize_url(url).ok())
-            {
-                links.insert(url);
+                .filter(|url| url.len() <= MAX_URL_BYTES && !links.contains(url))
+            else {
+                continue;
+            };
+            link_bytes += url.len();
+            if links.len() == MAX_LINKS || link_bytes > MAX_LINK_BYTES {
+                break;
             }
+            links.insert(url);
         }
         let title = if title.is_empty() {
             blocks
@@ -275,4 +290,50 @@ fn clean_code(value: &str) -> String {
         .replace('\r', "\n")
         .trim()
         .into()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn links(head: &str, anchors: &str) -> Vec<String> {
+        let html =
+            format!("<html><head>{head}</head><body><main><p>Text</p>{anchors}</main></body>");
+        let page = Url::parse("https://docs.example/guide/").unwrap();
+        extract(&html, &page, 1).unwrap().links
+    }
+
+    #[test]
+    fn links_over_the_url_limit_are_dropped() {
+        let long = "x".repeat(MAX_URL_BYTES);
+        assert_eq!(
+            links("", &format!("<a href='/{long}'>a</a><a href='/b'>b</a>")),
+            ["https://docs.example/b"]
+        );
+        // Every relative link repeats the base; an absolute one does not need it.
+        assert_eq!(
+            links(
+                &format!("<base href='/{long}/'>"),
+                "<a href='a'>a</a><a href='/b'>b</a><a href='https://docs.example/c'>c</a>"
+            ),
+            ["https://docs.example/c"]
+        );
+    }
+
+    #[test]
+    fn links_of_one_page_are_bounded() {
+        let anchors = |count: usize| {
+            (0..count)
+                .map(|index| format!("<a href={index}>"))
+                .collect::<String>()
+        };
+        assert_eq!(links("", &anchors(MAX_LINKS + 10)).len(), MAX_LINKS);
+        let base = format!("<base href='/{}/'>", "x".repeat(MAX_URL_BYTES / 2));
+        let kept = links(&base, &anchors(MAX_LINK_BYTES / MAX_URL_BYTES * 3));
+        let bytes = kept.iter().map(String::len).sum::<usize>();
+        assert!(
+            (MAX_LINK_BYTES / 2..=MAX_LINK_BYTES).contains(&bytes),
+            "{bytes}"
+        );
+    }
 }
