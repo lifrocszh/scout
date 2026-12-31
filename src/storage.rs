@@ -70,6 +70,19 @@ pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     sync_directory(parent)
 }
 
+/// Remove what interrupted writes left directly in `directory`. A Generation's checksums cover every
+/// file in its directory, so such a file must not be there when it is sealed.
+pub(crate) fn remove_temporaries(directory: &Path) -> Result<(), Error> {
+    let failed = |error| Error::storage(format!("clean up {}: {error}", directory.display()));
+    for entry in fs::read_dir(directory).map_err(failed)? {
+        let path = entry.map_err(failed)?.path();
+        if path.to_string_lossy().ends_with(TEMPORARY_SUFFIX) {
+            fs::remove_file(&path).map_err(failed)?;
+        }
+    }
+    Ok(())
+}
+
 /// Take the advisory lock on the file at `path`, creating it if needed. `None` means another
 /// process holds it. The lock lasts as long as the returned file is open.
 pub(crate) fn lock_exclusive(path: &Path) -> io::Result<Option<File>> {

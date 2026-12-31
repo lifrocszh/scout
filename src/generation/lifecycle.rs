@@ -2,7 +2,7 @@ use super::GenerationPointer;
 use super::checksums::refresh_manifest_checksum;
 use super::validation::{load_generation_manifest, validate_generation, write_generation_manifest};
 use crate::error::Error;
-use crate::storage::{lock_exclusive, new_run_id};
+use crate::storage::{lock_exclusive, remove_temporaries, write_replacing};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::OsStr;
@@ -37,9 +37,9 @@ pub(crate) fn activate_generation(data_dir: &Path, generation_id: &str) -> Resul
         }));
     }
     if let Some(current) = current.filter(|current| validate_pointer(data_dir, current).is_ok()) {
-        write_pointer_atomic(data_dir, "PREVIOUS", &current)?;
+        write_pointer(data_dir, "PREVIOUS", &current)?;
     }
-    write_pointer_atomic(data_dir, "CURRENT", &pointer)?;
+    write_pointer(data_dir, "CURRENT", &pointer)?;
     Ok(json!({
         "generation_id": pointer.generation_id,
         "manifest_sha256": pointer.manifest_sha256,
@@ -63,7 +63,7 @@ pub(crate) fn recover_generation(data_dir: &Path) -> Result<Value, Error> {
     if let Some(pointer) = previous.as_ref()
         && validate_pointer(data_dir, pointer).is_ok()
     {
-        write_pointer_atomic(data_dir, "CURRENT", pointer)?;
+        write_pointer(data_dir, "CURRENT", pointer)?;
         return Ok(json!({
             "generation_id": pointer.generation_id,
             "manifest_sha256": pointer.manifest_sha256,
@@ -93,7 +93,7 @@ pub(crate) fn recover_generation(data_dir: &Path) -> Result<Value, Error> {
             generation_id: manifest.generation_id,
             manifest_sha256: manifest.manifest_sha256,
         };
-        write_pointer_atomic(data_dir, "CURRENT", &pointer)?;
+        write_pointer(data_dir, "CURRENT", &pointer)?;
         return Ok(json!({
             "generation_id": pointer.generation_id,
             "manifest_sha256": pointer.manifest_sha256,
@@ -120,8 +120,9 @@ pub(crate) fn prune_generations(
     explicitly_retained: &[String],
 ) -> Result<Value, Error> {
     let _lock = GenerationLock::acquire(data_dir)?;
-    let current = read_pointer(data_dir, "CURRENT").ok().flatten();
-    let previous = read_pointer(data_dir, "PREVIOUS").ok().flatten();
+    // An unreadable pointer may name any Generation, so nothing is safe to remove.
+    let current = read_pointer(data_dir, "CURRENT")?;
+    let previous = read_pointer(data_dir, "PREVIOUS")?;
     let mut protected = explicitly_retained.iter().cloned().collect::<HashSet<_>>();
     if let Some(pointer) = current.as_ref() {
         protected.insert(pointer.generation_id.clone());
@@ -225,6 +226,7 @@ fn staged_builds(data_dir: &Path, generation_id: &str) -> Result<Vec<PathBuf>, E
 /// Marks a staged build `sealed` and moves it to `sealed`. An activation that was killed in
 /// between leaves the mark behind, so a build that has it continues from there.
 fn seal_generation(staging: &Path, sealed: &Path) -> Result<(), Error> {
+    remove_temporaries(staging)?;
     if load_generation_manifest(staging)?.status != "sealed" {
         let mut manifest = validate_generation(staging, "validated")?;
         manifest.status = "sealed".into();
@@ -260,22 +262,8 @@ pub(crate) fn validate_pointer(data_dir: &Path, pointer: &GenerationPointer) -> 
     Ok(())
 }
 
-fn write_pointer_atomic(
-    data_dir: &Path,
-    name: &str,
-    pointer: &GenerationPointer,
-) -> Result<(), Error> {
+fn write_pointer(data_dir: &Path, name: &str, pointer: &GenerationPointer) -> Result<(), Error> {
     let bytes = serde_json::to_vec_pretty(pointer)
         .map_err(|e| Error::storage(format!("serialize {name} pointer: {e}")))?;
-    fs::create_dir_all(data_dir)
-        .map_err(|e| Error::storage(format!("create data directory: {e}")))?;
-    let temporary = data_dir.join(format!(".{name}.tmp-{}", new_run_id()));
-    fs::write(&temporary, bytes)
-        .map_err(|e| Error::storage(format!("write temporary {name} pointer: {e}")))?;
-    fs::rename(&temporary, data_dir.join(name))
-        .map_err(|e| Error::storage(format!("publish {name} pointer: {e}")))?;
-    if let Ok(directory) = File::open(data_dir) {
-        let _ = directory.sync_all();
-    }
-    Ok(())
+    write_replacing(&data_dir.join(name), &bytes)
 }

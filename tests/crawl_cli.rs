@@ -1259,6 +1259,9 @@ fn activation_finishes_an_interrupted_seal() {
         fs::remove_file(data_dir.join("CURRENT")).expect("remove CURRENT");
         fs::rename(data_dir.join("generations").join(generation_id), &staging)
             .expect("undo the rename");
+        // What a kill inside one of the writes leaves behind.
+        fs::write(staging.join(".checksums.sha256.run-1-0.scout-tmp"), b"par")
+            .expect("leave a partial write");
         if !checksums_updated {
             fs::write(staging.join("checksums.sha256"), validated_checksums)
                 .expect("undo the checksum update");
@@ -1375,5 +1378,34 @@ fn embedding_cache_lock_ends_with_its_holder() {
         stderr.contains("embedding reuse cache is already in use"),
         "stderr: {stderr}"
     );
+    fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+#[test]
+fn prune_refuses_to_guess_which_generation_is_active() {
+    let (data_dir, snapshot_id) = crawled_data_dir("prune-pointer");
+    let generations = activated_generations(&data_dir, &snapshot_id, [240, 200, 180]);
+    for pointer in ["CURRENT", "PREVIOUS"] {
+        let intact = fs::read(data_dir.join(pointer)).expect("read Generation pointer");
+        fs::write(data_dir.join(pointer), b"").expect("truncate Generation pointer");
+
+        let pruned = scout(&data_dir, &["index", "prune"]);
+
+        let stderr = String::from_utf8_lossy(&pruned.stderr);
+        for generation_id in &generations {
+            assert!(
+                data_dir.join("generations").join(generation_id).is_dir(),
+                "prune with an unreadable {pointer} removed {generation_id}"
+            );
+        }
+        assert!(!pruned.status.success(), "prune ignored {pointer}");
+        assert!(
+            stderr.contains(&format!("parse {pointer} pointer")),
+            "stderr: {stderr}"
+        );
+        fs::write(data_dir.join(pointer), intact).expect("restore Generation pointer");
+    }
+    scout_ok(&data_dir, &["index", "prune"]);
+    assert!(!data_dir.join("generations").join(&generations[0]).exists());
     fs::remove_dir_all(data_dir).expect("cleanup");
 }

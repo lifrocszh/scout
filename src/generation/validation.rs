@@ -8,8 +8,7 @@ use super::{
     SemanticEvidence,
 };
 use crate::error::Error;
-use crate::storage::parse_jsonl;
-use crate::storage::sha256_hex;
+use crate::storage::{parse_jsonl, sha256_hex, write_replacing};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::Path;
@@ -44,8 +43,7 @@ pub(super) fn write_generation_manifest(
     manifest.manifest_sha256 = manifest_digest(manifest)?;
     let bytes = serde_json::to_vec_pretty(manifest)
         .map_err(|e| Error::storage(format!("serialize Generation manifest: {e}")))?;
-    fs::write(path, bytes)
-        .map_err(|e| Error::storage(format!("write Generation manifest {}: {e}", path.display())))
+    write_replacing(path, &bytes)
 }
 
 pub(crate) fn validate_generation(

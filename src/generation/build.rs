@@ -12,7 +12,7 @@ use crate::crawl::page_id;
 use crate::error::Error;
 use crate::observability::Events;
 use crate::storage::{
-    TEMPORARY_SUFFIX, jsonl, normalize_text, now, parse_jsonl, sha256_hex, trim_snippet,
+    jsonl, normalize_text, now, parse_jsonl, remove_temporaries, sha256_hex, trim_snippet,
     write_if_absent, write_json,
 };
 use serde_json::{Value, json};
@@ -378,24 +378,7 @@ fn remove_incomplete_artifacts(staging: &Path) -> Result<(), Error> {
             })?;
         }
     }
-    // Checksums cover every file in the directory, so a file that an
-    // interrupted write left behind must not be sealed into the Generation.
-    for entry in fs::read_dir(staging)
-        .map_err(|error| Error::storage(format!("read {}: {error}", staging.display())))?
-    {
-        let path = entry
-            .map_err(|error| Error::storage(format!("read {}: {error}", staging.display())))?
-            .path();
-        if path.to_string_lossy().ends_with(TEMPORARY_SUFFIX) {
-            fs::remove_file(&path).map_err(|error| {
-                Error::storage(format!(
-                    "remove interrupted write {}: {error}",
-                    path.display()
-                ))
-            })?;
-        }
-    }
-    Ok(())
+    remove_temporaries(staging)
 }
 
 fn completed_build_summary(staging: &Path, manifest: &GenerationManifest) -> Result<Value, Error> {
@@ -537,6 +520,7 @@ fn alias_identity_url(alias: &StoredAlias) -> Option<&str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::storage::TEMPORARY_SUFFIX;
 
     #[test]
     fn resume_cleanup_keeps_only_the_build_inputs() {

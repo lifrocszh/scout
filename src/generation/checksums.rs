@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::storage::{sha256_hex, write_if_absent};
+use crate::storage::{sha256_hex, write_if_absent, write_replacing};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::Read;
@@ -41,8 +41,7 @@ pub(super) fn refresh_manifest_checksum(staging: &Path) -> Result<(), Error> {
             _ => format!("{line}\n"),
         })
         .collect::<String>();
-    fs::write(&path, refreshed)
-        .map_err(|e| Error::storage(format!("refresh Generation checksums: {e}")))
+    write_replacing(&path, refreshed.as_bytes())
 }
 
 fn checksum_payload(staging: &Path) -> Result<Vec<u8>, Error> {
