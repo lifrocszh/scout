@@ -86,8 +86,9 @@ kubectl -n scout delete pvc,secret -l app.kubernetes.io/instance=scout
 | postgres | `pg_isready` | `pg_isready` |
 
 `/healthz` and `/readyz` are served by the same listener as `/metrics` (`--metrics-bind`). Every pod has
-requests and memory limits (CPU requests set what the HPA scales against), runs as the image's non-root
-user with a read-only root filesystem, and carries Prometheus scrape annotations.
+requests and memory limits (CPU requests set what the HPA scales against) and runs as a non-root user.
+The root filesystem is read-only except in the Postgres and Kafka broker pods. The coordinator,
+workers, `serve`, the Kafka relay and the reducer carry Prometheus scrape annotations.
 
 **Graceful stop.** Kubernetes sends SIGTERM, which the coordinator, workers and `serve` now handle
 (as SIGINT already was). A worker turns unready, finishes its in-flight task for up to
