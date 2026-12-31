@@ -62,9 +62,10 @@ of the run come back in `skipped_task_ids`.
 
 One policy is used by both crawlers:
 
-- **429 and 503** double the origin's *extra* start spacing, from at least 1 s up to 60 s. They
-  also hold the origin's next start for that long, or for `Retry-After` if that is longer.
-  `Retry-After` can be seconds or an HTTP date, and is capped at 5 min.
+- **429 and 503**, whatever the size of their body, double the origin's *extra* start spacing,
+  from at least 1 s up to 60 s. They also hold the origin's next start for that long, or for
+  `Retry-After` if that is longer. `Retry-After` can be seconds or an HTTP date, and is capped at
+  5 min.
 - **Other responses below 500** take an eighth off the extra spacing. It drops to zero below
   100 ms. Going from 60 s back to zero takes about fifty healthy responses.
 - **Other 5xx and transport errors** do not change it.

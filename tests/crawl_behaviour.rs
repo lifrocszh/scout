@@ -135,11 +135,16 @@ fn docs(path: &str, _nth: usize) -> (u16, Vec<(&'static str, String)>, String) {
     }
 }
 
-/// Throttling origin: the first request for `/a` is refused with 429 and `Retry-After: 1`.
+/// Throttling origin: the first request for `/a` is refused with 429, `Retry-After: 1` and a
+/// body over the page limit.
 fn throttled(path: &str, nth: usize) -> (u16, Vec<(&'static str, String)>, String) {
     match (path, nth) {
         ("/robots.txt", _) => (200, vec![], "User-agent: *\nAllow: /\n".into()),
-        ("/a", 1) => (429, vec![("Retry-After", "1".into())], "slow down".into()),
+        ("/a", 1) => (
+            429,
+            vec![("Retry-After", "1".into())],
+            "slow down ".repeat(10_000),
+        ),
         ("/a", _) => (200, vec![], html(&page_text(5))),
         ("/b", _) => (200, vec![], html(&page_text(6))),
         ("/c", _) => (200, vec![], html(&page_text(7))),
@@ -253,7 +258,7 @@ fn fixture_crawl_reports_duplicates_dead_letters_and_throttling() {
     fs::write(
         &config,
         format!(
-            "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\nuser_agent = \"Scout-Test/1 (+https://example.invalid/scout)\"\npage_target = 20\nmin_content_chars = 20\nglobal_concurrency = 2\norigin_concurrency = 1\nmin_start_spacing_ms = 10\nrequest_timeout_seconds = 5\nmax_attempts = 2\nretry_backoff_ms = 10\nretry_max_delay_ms = 10\nmax_total_attempts = 100\nmax_duration_seconds = 90\nrobots_cache_seconds = 60\nmax_frontier = 50\n\n[[sources]]\nsource_id = \"docs\"\nseeds = [\"{d}/one\", \"{d}/two\", \"{d}/three\", \"{d}/four\", \"{d}/broken\"]\nallowed_origins = [\"{d}\"]\npath_prefixes = [\"/\"]\n\n[[sources]]\nsource_id = \"slow\"\nseeds = [\"{s}/a\", \"{s}/b\", \"{s}/c\"]\nallowed_origins = [\"{s}\"]\npath_prefixes = [\"/\"]\n",
+            "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\nuser_agent = \"Scout-Test/1 (+https://example.invalid/scout)\"\npage_target = 20\nmin_content_chars = 20\nmax_decoded_body_bytes = 65536\nglobal_concurrency = 2\norigin_concurrency = 1\nmin_start_spacing_ms = 10\nrequest_timeout_seconds = 5\nmax_attempts = 2\nretry_backoff_ms = 10\nretry_max_delay_ms = 10\nmax_total_attempts = 100\nmax_duration_seconds = 90\nrobots_cache_seconds = 60\nmax_frontier = 50\n\n[[sources]]\nsource_id = \"docs\"\nseeds = [\"{d}/one\", \"{d}/two\", \"{d}/three\", \"{d}/four\", \"{d}/broken\"]\nallowed_origins = [\"{d}\"]\npath_prefixes = [\"/\"]\n\n[[sources]]\nsource_id = \"slow\"\nseeds = [\"{s}/a\", \"{s}/b\", \"{s}/c\"]\nallowed_origins = [\"{s}\"]\npath_prefixes = [\"/\"]\n",
             d = docs.url,
             s = slow.url,
         ),

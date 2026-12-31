@@ -2465,3 +2465,45 @@ fn late_robots_permit_retries_the_task_and_does_not_deny_the_origin() {
         paths.len() as i64
     );
 }
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn lost_page_permit_retries_the_page() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/one", "/large"])], 20, 0, 50, 20);
+    let _coordinator = run.coordinator("lost");
+    // The release finds no live permit, as after an outage longer than the permit.
+    change_first_permit(&mut run, "page", "completed", "RETURN NULL;");
+    run.finish_workers(&mut [run.worker("steady-worker", None)]);
+    drop_permit_change(&mut run);
+
+    let rejected: Vec<(String, String)> = run
+        .database
+        .query(
+            "SELECT t.normalized_url, r.rejection_reason
+             FROM scout_crawl_task_results r JOIN scout_crawl_tasks t USING (task_id)
+             WHERE r.crawl_run_id = $1 AND r.rejection_reason <> ''",
+            &[&run.id],
+        )
+        .unwrap()
+        .iter()
+        .map(|row| (row.get(0), row.get(1)))
+        .collect();
+    assert_eq!(
+        rejected,
+        [(
+            format!("{}/large", fixture.origins[0]),
+            "body_limit_exceeded".into()
+        )]
+    );
+    assert_eq!(
+        run.count("scout_crawl_task_results", "capture_metadata IS NOT NULL"),
+        1
+    );
+    let failed: Vec<_> = run
+        .events()
+        .into_iter()
+        .filter(|event| event["event"] == "worker.task_failed")
+        .collect();
+    assert_eq!(failed.len(), 1, "{failed:?}");
+}

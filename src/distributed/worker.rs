@@ -126,6 +126,8 @@ struct HttpResponse {
 enum RequestError {
     /// The origin could not be reached or its answer is no use.
     Origin(Error),
+    /// The body is larger than the caller allows.
+    BodyLimit,
     /// The permit was late, refused or lost, which says nothing about the origin.
     Worker(Error),
 }
@@ -140,6 +142,7 @@ impl From<RequestError> for Error {
     fn from(error: RequestError) -> Self {
         match error {
             RequestError::Origin(error) | RequestError::Worker(error) => error,
+            RequestError::BodyLimit => Error::safety("response body exceeded configured limit"),
         }
     }
 }
@@ -724,17 +727,16 @@ async fn process_task(ctx: &WorkerContext, lease: &proto::Lease) -> Result<TaskR
                 .min(ctx.config.max_extraction_bytes),
         )
         .await
-        .map_err(Error::from)
         {
             Ok(response) => response,
-            Err(error) if error.code == "safety_cap" => {
+            Err(RequestError::BodyLimit) => {
                 return Ok(TaskReport {
                     capture: None,
                     rejection_reason: "body_limit_exceeded".into(),
                     discovered_urls: discovered.into_iter().collect(),
                 });
             }
-            Err(error) => return Err(error),
+            Err(error) => return Err(error.into()),
         };
         if (300..400).contains(&response.status) {
             let Some(location) = response.location.as_deref() else {
@@ -973,7 +975,7 @@ async fn request(
                     );
                 }
                 Ok(proto::acquire_request_permit_response::Decision::AlreadyCompleted) => {
-                    return Err(Error::safety(
+                    return Err(Error::storage(
                         "request permit already completed; do not repeat HTTP",
                     )
                     .into());
@@ -1033,24 +1035,19 @@ async fn request(
             .get(reqwest::header::RETRY_AFTER)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
-        if response
-            .content_length()
-            .is_some_and(|length| length > body_limit as u64)
-        {
-            count_page("body_error");
-            measurement.finish("body_limit", 0);
-            release_permit(ctx, permit_id, "body_limit").await?;
-            return Err(RequestError::Origin(Error::safety(
-                "response body exceeded configured limit",
-            )));
-        }
         let body = match read_limited(response, body_limit).await {
             Ok(body) => body,
+            // Any other status than a success says enough without its body.
+            Err(_) if !(200..300).contains(&status) => Vec::new(),
             Err(error) => {
+                let outcome = match error {
+                    RequestError::BodyLimit => "body_limit",
+                    _ => "body_read_error",
+                };
                 count_page("body_error");
-                measurement.finish("body_read_error", 0);
-                release_permit(ctx, permit_id, "body_read_error").await?;
-                return Err(RequestError::Origin(error));
+                measurement.finish(outcome, 0);
+                release_permit(ctx, permit_id, outcome).await?;
+                return Err(error);
             }
         };
         let outcome = if status < 400 {
@@ -1091,15 +1088,22 @@ async fn request(
     Err(Error::safety("request attempt loop exhausted").into())
 }
 
-async fn read_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, Error> {
-    let mut body = Vec::new();
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|error| Error::fetch(format!("read response body: {error}")))?
+async fn read_limited(
+    mut response: reqwest::Response,
+    limit: usize,
+) -> Result<Vec<u8>, RequestError> {
+    if response
+        .content_length()
+        .is_some_and(|length| length > limit as u64)
     {
+        return Err(RequestError::BodyLimit);
+    }
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|error| {
+        RequestError::Origin(Error::fetch(format!("read response body: {error}")))
+    })? {
         if body.len().saturating_add(chunk.len()) > limit {
-            return Err(Error::safety("response body exceeded configured limit"));
+            return Err(RequestError::BodyLimit);
         }
         body.extend_from_slice(&chunk);
     }
@@ -1135,7 +1139,7 @@ async fn report_permit(
         .await
         .map_err(|error| Error::storage(format!("release request permit: {error}")))?;
     if response.protocol_version != PROTOCOL_VERSION || !response.success {
-        return Err(Error::safety(
+        return Err(Error::storage(
             "request permit expired or release was rejected",
         ));
     }
@@ -1188,7 +1192,7 @@ async fn ensure_robots(
                     let response = request(ctx, lease, &current, "robots", 512 * 1024).await;
                     let response = match response {
                         Ok(response) => response,
-                        Err(RequestError::Origin(_)) => break,
+                        Err(RequestError::Origin(_) | RequestError::BodyLimit) => break,
                         // Only the origin itself may close the origin to every worker. The
                         // refresh claim expires, and the retried task makes a new one.
                         Err(RequestError::Worker(error)) => return Err(error),
