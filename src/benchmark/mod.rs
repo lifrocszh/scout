@@ -460,7 +460,9 @@ fn execute_benchmark(config_path: &Path, data_dir: &Path, run_id: &str) -> Resul
     if let Some(replay) = config.replay_crawl_dir.as_ref() {
         resource_sampler.set_phase("crawl-replay")?;
         let started = Instant::now();
-        let integrity_verified = replay_valid;
+        let integrity_verified = inspect_replay_crawl(replay, &config.corpus_snapshot_id)["valid"]
+            .as_bool()
+            .unwrap_or(false);
         samples.push(BenchmarkSample {
             phase: "crawl-replay".into(),
             run: 1,
@@ -766,6 +768,16 @@ fn execute_benchmark(config_path: &Path, data_dir: &Path, run_id: &str) -> Resul
             .map(|sample| sample.duration_ms)
             .collect::<Vec<_>>();
         distributions.insert(phase, benchmark_distribution(&values));
+    }
+    // Both index phases mix worker counts, which are different workloads.
+    let index_spread = index_build_spread(&samples);
+    for phase in ["index-fresh-staging", "index-worker"] {
+        if let Some(distribution) = distributions.get_mut(phase)
+            && distribution.sample_count > 0
+        {
+            distribution.median_spread = index_spread;
+            distribution.unstable = index_spread > BENCHMARK_INSTABILITY_LIMIT;
+        }
     }
     let mut serving_by_concurrency = BTreeMap::new();
     let mut unstable_concurrency_levels = Vec::new();
@@ -1239,6 +1251,23 @@ pub(crate) fn benchmark_query_order(
         queries.swap(index, (state as usize) % (index + 1));
     }
     Ok(queries)
+}
+
+/// The largest spread between index builds that used the same worker count.
+fn index_build_spread(samples: &[BenchmarkSample]) -> f64 {
+    let mut durations = BTreeMap::<usize, Vec<f64>>::new();
+    for sample in samples.iter().filter(|sample| sample.integrity_verified) {
+        if let Some(worker_count) = sample.worker_count {
+            durations
+                .entry(worker_count)
+                .or_default()
+                .push(sample.duration_ms);
+        }
+    }
+    durations
+        .values()
+        .map(|repeats| benchmark_distribution(repeats).median_spread)
+        .fold(0.0, f64::max)
 }
 
 pub(crate) fn benchmark_distribution(values: &[f64]) -> BenchmarkDistribution {

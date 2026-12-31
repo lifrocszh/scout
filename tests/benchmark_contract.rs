@@ -518,7 +518,46 @@ fn benchmark_protocol_contract_records_replay_staging_cold_warm_and_latency_evid
         String::from_utf8_lossy(&output.stderr)
     );
 
-    let (_plan, _report, samples) = benchmark_artifacts(data_dir.path());
+    let (_plan, report, samples) = benchmark_artifacts(data_dir.path());
+    // Builds with different worker counts are different workloads, so only repeats of the same
+    // count say whether the timings are stable.
+    // This profile's writer memory is too small for more than one worker, so those builds fail.
+    let mut builds = std::collections::BTreeMap::<u64, Vec<f64>>::new();
+    for sample in samples
+        .iter()
+        .filter(|sample| sample["status"] == "complete")
+    {
+        if let Some(workers) = sample["worker_count"].as_u64() {
+            let duration = sample["duration_ms"].as_f64().expect("build duration");
+            builds.entry(workers).or_default().push(duration);
+        }
+    }
+    let spread = builds
+        .into_values()
+        .map(|mut durations| {
+            assert_eq!(durations.len(), 3);
+            durations.sort_by(f64::total_cmp);
+            (durations[2] - durations[0]) / durations[1]
+        })
+        .fold(0.0, f64::max);
+    for phase in ["index-fresh-staging", "index-worker"] {
+        let reported = report["distributions"][phase]["median_spread"]
+            .as_f64()
+            .expect("index build spread");
+        assert!(
+            (reported - spread).abs() < 1e-9,
+            "{phase} reports a spread of {reported}, repeats of one worker count spread {spread}"
+        );
+    }
+    let replay = samples
+        .iter()
+        .find(|sample| sample["phase"] == "crawl-replay")
+        .expect("replay sample");
+    // Reading and hashing the recorded Crawl takes well over ten microseconds.
+    assert!(
+        replay["duration_ms"].as_f64().expect("replay duration") > 0.01,
+        "the replay sample timed nothing: {replay}"
+    );
     let phases = samples
         .iter()
         .filter_map(|sample| sample["phase"].as_str())
