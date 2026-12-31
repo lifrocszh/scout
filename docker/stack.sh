@@ -36,8 +36,12 @@ log() { printf 'stack: %s\n' "$*" >&2; }
 
 crawl_completed() { grep -qs '"event":"crawl.completed"' "$EVENT_LOG"; }
 
+# The coordinator's last event, written as it stops after crawl.completed. Materializing needs the
+# log to end with it, so a coordinator killed between the two has to run once more.
+crawl_log_ended() { tail -n 1 "$EVENT_LOG" 2>/dev/null | grep -q '"event":"crawl.concurrency"'; }
+
 coordinator() {
-  if crawl_completed; then
+  if crawl_completed && crawl_log_ended; then
     log "crawl $RUN_ID already completed; nothing to crawl"
     return 0
   fi
@@ -53,13 +57,15 @@ coordinator() {
   local pid=$!
   # `docker compose stop` sends SIGINT here (stop_signal); pass it on.
   trap 'kill -INT "$pid" 2>/dev/null || true' INT TERM
-  while kill -0 "$pid" 2>/dev/null; do
-    if crawl_completed; then
-      log "crawl $RUN_ID completed; stopping the coordinator"
-      kill -INT "$pid"
-      break
-    fi
-    sleep 1
+  # Repeat the signal until it exits. A coordinator restarted to end the log of a completed crawl
+  # is still starting up here, and a background job ignores SIGINT until it installs a handler.
+  # (Sleep first: before the job has executed scout, the signal would kill it.)
+  local told=
+  while sleep 1 && kill -0 "$pid" 2>/dev/null; do
+    crawl_completed || continue
+    [ -n "$told" ] || log "crawl $RUN_ID completed; stopping the coordinator"
+    told=1
+    kill -INT "$pid" 2>/dev/null || true
   done
   wait "$pid"
 }
