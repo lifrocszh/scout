@@ -19,27 +19,30 @@ pub(crate) struct RobotsRule {
 }
 
 impl RobotsPolicy {
-    /// Whether the rules allow a URL's path and query.
+    /// Whether the rules for Scout's default user agent allow a URL's path and query.
+    #[cfg(test)]
     pub(crate) fn allows(&self, path: &str) -> bool {
+        self.allows_agent("Scout/0.1", path)
+    }
+
+    /// Whether the rules for this user agent allow a URL's path and query. The groups that name
+    /// its product token apply; without one, those for `*` do.
+    pub(crate) fn allows_agent(&self, user_agent: &str, path: &str) -> bool {
         // Only a rule can hold a wildcard, so these characters are literal here.
         let path = normalize_escapes(path)
             .replace('*', "%2A")
             .replace('$', "%24");
-        let has_specific_group = self
-            .groups
-            .iter()
-            .any(|group| group.agents.iter().any(|agent| agent == "scout"));
+        let product = product_token(user_agent);
+        let names =
+            |group: &RobotsGroup, name: &str| group.agents.iter().any(|agent| agent == name);
+        let agent = if self.groups.iter().any(|group| names(group, &product)) {
+            product.as_str()
+        } else {
+            "*"
+        };
         self.groups
             .iter()
-            .filter(|group| {
-                group.agents.iter().any(|agent| {
-                    if has_specific_group {
-                        agent == "scout"
-                    } else {
-                        agent == "*"
-                    }
-                })
-            })
+            .filter(|group| names(group, agent))
             .flat_map(|group| group.rules.iter())
             .filter(|rule| !rule.path.is_empty())
             .map(|rule| (normalize_escapes(&rule.path), rule.allow))
@@ -47,6 +50,16 @@ impl RobotsPolicy {
             .max_by_key(|(pattern, allow)| (pattern.len(), *allow))
             .is_none_or(|(_, allow)| allow)
     }
+}
+
+/// The name that robots.txt groups use for a crawler: `Scout/0.1 (+https://...)` is `scout`.
+fn product_token(user_agent: &str) -> String {
+    user_agent
+        .trim_start()
+        .split(|character: char| character == '/' || character.is_whitespace())
+        .next()
+        .unwrap_or_default()
+        .to_ascii_lowercase()
 }
 
 /// Whether a robots pattern matches the start of `path`. `*` stands for any characters and a

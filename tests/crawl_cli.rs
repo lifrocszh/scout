@@ -1029,6 +1029,16 @@ fn robots_rules_apply_to_queries_and_escaped_paths() {
 }
 
 #[test]
+fn robots_groups_are_chosen_by_the_configured_user_agent() {
+    // write_config sets user_agent = "FixtureBot/9.1".
+    let paths = requested_paths(
+        "User-agent: Scout\nDisallow: /\n\nUser-agent: fixturebot\nDisallow: /closed\n\nUser-agent: *\nDisallow: /open\n",
+        &["/open", "/closed"],
+    );
+    assert_eq!(paths, ["/", "/open", "/robots.txt"]);
+}
+
+#[test]
 fn transient_fixture_failure_retries_within_attempt_cap() {
     let data_dir = temp_dir("retry");
     let (origin, server) = retrying_fixture_server();

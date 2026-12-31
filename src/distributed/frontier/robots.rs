@@ -16,7 +16,15 @@ impl FrontierStore {
         origin: &str,
         path: &str,
     ) -> Result<RobotsDecision, Error> {
-        self.robots_decision_inner(None, run_id, worker_id, refresh_epoch, origin, path)
+        self.robots_decision_inner(
+            None,
+            run_id,
+            worker_id,
+            refresh_epoch,
+            origin,
+            path,
+            "Scout/0.1",
+        )
     }
 
     pub(crate) fn robots_decision_for_task(
@@ -25,6 +33,7 @@ impl FrontierStore {
         refresh_epoch: Option<i64>,
         origin: &str,
         path: &str,
+        user_agent: &str,
     ) -> Result<RobotsDecision, Error> {
         self.robots_decision_inner(
             Some(task),
@@ -33,6 +42,7 @@ impl FrontierStore {
             refresh_epoch,
             origin,
             path,
+            user_agent,
         )
     }
 
@@ -44,6 +54,7 @@ impl FrontierStore {
         refresh_epoch: Option<i64>,
         origin: &str,
         path: &str,
+        user_agent: &str,
     ) -> Result<RobotsDecision, Error> {
         validate_request_identity(worker_id, "worker_id")?;
         let normalized_origin = normalize_origin(origin)?;
@@ -124,7 +135,7 @@ impl FrontierStore {
                         serde_json::from_str(&serialized).map_err(|error| {
                             Error::storage(format!("decode shared robots policy: {error}"))
                         })?;
-                    policy.allows(path)
+                    policy.allows_agent(user_agent, path)
                 };
                 let sitemaps = if state == "ready" {
                     let serialized: String = row.get(1);

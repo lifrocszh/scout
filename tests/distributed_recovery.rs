@@ -2507,3 +2507,40 @@ fn lost_page_permit_retries_the_page() {
         .collect();
     assert_eq!(failed.len(), 1, "{failed:?}");
 }
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
+fn stored_robots_policy_is_matched_with_the_configured_user_agent() {
+    let fixture = Fixture::with_sitemaps("none");
+    // The run crawls as "Scout-Test/1 (+https://example.invalid/scout)".
+    let mut run = Run::new(&fixture, &[("docs", &["/one", "/two"])], 20, 0, 50, 20);
+    let _coordinator = run.coordinator("stored");
+    let policy = r#"{"groups":[{"agents":["scout-test"],"rules":[{"allow":false,"path":"/o*e$"}]},{"agents":["scout","*"],"rules":[{"allow":false,"path":"/two"}]}],"sitemaps":[]}"#;
+    run.database
+        .execute(
+            "INSERT INTO scout_crawl_robots_policy
+             (crawl_run_id, origin, state, policy, body_sha256, refresh_epoch, fetched_at, expires_at)
+             VALUES ($1, $2, 'ready', $3, repeat('0', 64), 1, clock_timestamp(),
+                     clock_timestamp() + interval '1 hour')",
+            &[&run.id, &fixture.origins[0], &policy],
+        )
+        .unwrap();
+    run.finish_workers(&mut [run.worker("steady-worker", None)]);
+
+    let requested: Vec<_> = fixture
+        .metrics
+        .lock()
+        .unwrap()
+        .counts
+        .keys()
+        .cloned()
+        .collect();
+    assert_eq!(requested, ["/two"]);
+    assert_eq!(
+        run.count(
+            "scout_crawl_task_results",
+            "rejection_reason = 'robots_denied'"
+        ),
+        1
+    );
+}

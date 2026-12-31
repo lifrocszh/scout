@@ -135,7 +135,7 @@ impl<'a> CrawlWorker<'a> {
             let body_sha256 = sha256_hex(&body);
             let rules = parse_robots(&body);
             let sitemap_page_count = self.expand_sitemaps(&origin, &rules)?;
-            let allowed = rules.allows(path_and_query(&parsed));
+            let allowed = rules.allows_agent(&self.config.user_agent, path_and_query(&parsed));
             self.coordinator.cache_robots(
                 origin,
                 CachedRobots {
@@ -177,7 +177,7 @@ impl<'a> CrawlWorker<'a> {
                 continue;
             }
             let sitemap = Url::parse(&sitemap_url).expect("normalized sitemap URL parses");
-            if !rules.allows(path_and_query(&sitemap)) {
+            if !rules.allows_agent(&self.config.user_agent, path_and_query(&sitemap)) {
                 self.emit(
                     "sitemap.unavailable",
                     "failure",

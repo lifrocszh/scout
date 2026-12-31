@@ -368,7 +368,13 @@ impl Coordinator for CoordinatorRpc {
                     ));
                 }
                 let decision = frontier
-                    .robots_decision_for_task(&task, None, &origin, &request.path)
+                    .robots_decision_for_task(
+                        &task,
+                        None,
+                        &origin,
+                        &request.path,
+                        &context.config.user_agent,
+                    )
                     .map_err(to_status)?;
                 Ok(match decision {
                     RobotsDecision::Cached {

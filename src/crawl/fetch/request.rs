@@ -52,6 +52,7 @@ pub(super) struct RequestCoordinator {
     group_spacing: HashMap<String, Duration>,
     max_total_attempts: usize,
     deadline: Instant,
+    user_agent: String,
 }
 
 impl RequestCoordinator {
@@ -95,6 +96,7 @@ impl RequestCoordinator {
             group_spacing,
             max_total_attempts: config.max_total_attempts,
             deadline: Instant::now() + Duration::from_secs(config.max_duration_seconds),
+            user_agent: config.user_agent.clone(),
         }
     }
 
@@ -109,7 +111,12 @@ impl RequestCoordinator {
             .expect("robots cache lock")
             .get(origin)
             .filter(|cached| cached.fetched_at.elapsed() <= max_age)
-            .map(|cached| (cached.body_sha256.clone(), cached.rules.allows(path)))
+            .map(|cached| {
+                (
+                    cached.body_sha256.clone(),
+                    cached.rules.allows_agent(&self.user_agent, path),
+                )
+            })
     }
 
     pub(super) fn cache_robots(&self, origin: String, cached: CachedRobots) {

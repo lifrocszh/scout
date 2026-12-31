@@ -1,4 +1,4 @@
-# Crawl behaviour: near-duplicates, dead letters, adaptive rate limits
+# Crawl behaviour: near-duplicates, dead letters, adaptive rate limits, robots rules
 
 Three crawl-quality behaviours added for [issue #12](https://github.com/lifrocszh/scout/issues/12),
 on top of robots handling, per-origin budgets and retry backoff. None needs a new service.
@@ -79,6 +79,21 @@ transaction that completes the permit, under the run's policy lock, so a duplica
 not count twice. The hold reuses the `scout_crawl_request_spacing` gate that permits and the
 dispatcher deadline already read. A worker also caps its own `Retry-After` sleep before a retry at
 5 min.
+
+## Robots rules
+
+Both crawlers read `robots.txt` as RFC 9309 says (`src/crawl/robots.rs`):
+
+- The groups that name the product token of the configured `user_agent` apply (`scout` for
+  `Scout/0.1 (+https://...)`, in any case). Without such a group, those for `*` do.
+- Rules are matched against the path and query of a URL, with escapes normalized on both sides. `*`
+  stands for any characters and a final `$` for the end. The longest rule wins, and `Allow` wins
+  ties.
+- In a distributed crawl, `robots.txt` that the origin does not serve (no answer, repeated 5xx or
+  429, an unusable redirect or a body over 512 KiB) denies the origin for `robots_cache_seconds`. A
+  failure of the worker or the coordinator does not: the task is retried.
+
+`deny_path_prefixes` of a Source also match every spelling of a path.
 
 ## Tests
 
