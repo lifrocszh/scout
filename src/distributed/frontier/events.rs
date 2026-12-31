@@ -451,7 +451,7 @@ impl FrontierStore {
         run_id: &str,
         stop_reason: &str,
         completed_source_ids: &[String],
-        result_jobs: usize,
+        unprojected_results: impl Fn() -> usize,
     ) -> Result<bool, Error> {
         if !matches!(
             stop_reason,
@@ -459,7 +459,7 @@ impl FrontierStore {
         ) {
             return Err(Error::invalid("unknown Crawl stop reason"));
         }
-        if result_jobs > 0 {
+        if unprojected_results() > 0 {
             return Ok(false);
         }
         let mut tx = self
@@ -499,7 +499,9 @@ impl FrontierStore {
             )
             .map_err(|error| Error::database("check live Crawl leases", &error))?
             .get(0);
-        if live_leases > 0 {
+        // A result counts as unprojected from before it ends its lease until it is in the spool.
+        // Ask again now that no lease is live: one may have been accepted since.
+        if live_leases > 0 || unprojected_results() > 0 {
             return Ok(false);
         }
         if stop_reason == "frontier_exhausted" {

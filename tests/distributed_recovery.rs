@@ -862,6 +862,68 @@ fn completion_waits_for_accepted_capture_spool_projection() {
 
 #[test]
 #[ignore = "requires disposable PostgreSQL database"]
+fn completion_counts_a_result_accepted_while_it_waited_for_the_scheduler() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(
+        &fixture,
+        &[("docs", &["/slow"]), ("api", &["/good"])],
+        1,
+        0,
+        50,
+        2,
+    );
+    let _coordinator = run.coordinator("late-projection");
+    let mut workers = vec![
+        run.worker("late-worker-a", None),
+        run.worker("late-worker-b", None),
+    ];
+    wait(
+        || run.count("scout_crawl_tasks", "status='leased'") == 2,
+        "both claims",
+    );
+    let mut blocker = Client::connect(&run.database_url, NoTls).unwrap();
+    let mut scheduler_lock = blocker.transaction().unwrap();
+    scheduler_lock
+        .execute(
+            "SELECT 1 FROM scout_crawl_task_scheduler WHERE crawl_run_id=$1 FOR UPDATE",
+            &[&run.id],
+        )
+        .unwrap();
+    let spool = Connection::open(
+        run.dir
+            .join("crawls")
+            .join(&run.id)
+            .join("capture-spool.sqlite3"),
+    )
+    .unwrap();
+    let projected = || -> i64 {
+        spool
+            .query_row("SELECT count(*) FROM captures", [], |row| row.get(0))
+            .unwrap()
+    };
+    // "/good" meets the target, so completion starts and waits for the scheduler row.
+    wait(|| projected() == 1, "first projected capture");
+    spool.execute_batch("BEGIN IMMEDIATE").unwrap();
+    // "/slow" ends its lease in PostgreSQL, but its capture cannot reach the spool yet.
+    wait(
+        || {
+            run.count("scout_crawl_events", "event_type='capture_committed'") == 2
+                && run.count("scout_crawl_tasks", "status='leased'") == 0
+        },
+        "second accepted capture",
+    );
+    scheduler_lock.rollback().unwrap();
+    thread::sleep(Duration::from_millis(700));
+    let completed_early = run.stop_reason();
+    spool.execute_batch("ROLLBACK").unwrap();
+    assert_eq!(completed_early, None, "completed with one of two captures");
+    run.finish_workers(&mut workers);
+    wait(|| run.stop_reason().is_some(), "run completion");
+    assert_eq!(projected(), 2);
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
 fn run_completes_after_a_worker_died_and_the_others_left() {
     let fixture = Fixture::with_sitemaps("none");
     let mut run = Run::new(&fixture, &[("docs", &["/slow", "/good"])], 1, 0, 50, 2);

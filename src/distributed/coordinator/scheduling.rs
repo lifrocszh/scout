@@ -1,4 +1,5 @@
 //! One owner serializes scheduling policy while all PostgreSQL work uses bounded connections.
+use super::results::ResultPool;
 use super::rpc::{self, require_worker, task_to_proto};
 use super::storage_pressure::StoragePressureState;
 use super::*;
@@ -292,9 +293,6 @@ pub(super) async fn run(state: Arc<CoordinatorState>, mut commands: mpsc::Receiv
         }
 
         let notified = state.schedule_changed.notified();
-        let can_assign = state.results.ready_for_assignments();
-        let result_jobs = state.results.queued_jobs();
-        let max_outstanding = state.results.max_outstanding_tasks();
         let dispatch_started = std::time::Instant::now();
         let waits_for_dispatch = std::mem::take(&mut waits);
         let state_for_dispatch = state.clone();
@@ -318,9 +316,7 @@ pub(super) async fn run(state: Arc<CoordinatorState>, mut commands: mpsc::Receiv
                     &snapshot,
                     frontier,
                     &mut waits,
-                    can_assign,
-                    result_jobs,
-                    max_outstanding,
+                    &state_for_dispatch.results,
                     &mut events,
                     &mut claim_completions,
                 )
@@ -1066,13 +1062,13 @@ fn dispatch(
     snapshot: &CoordinatorSnapshot,
     frontier: &mut FrontierStore,
     waits: &mut Waits,
-    can_assign: bool,
-    result_jobs: usize,
-    max_outstanding: usize,
+    results: &ResultPool,
     events: &mut Vec<Event>,
     claim_completions: &mut Vec<ClaimCompletion>,
 ) -> Result<(bool, Option<Duration>), Status> {
     waits.claims.retain(|claim| !claim.reply.is_closed());
+    let can_assign = results.ready_for_assignments();
+    let result_jobs = results.queued_jobs();
     let run_id = context.run_id.clone();
     let reference = if waits.claims.is_empty() && waits.permits.is_empty() {
         0
@@ -1139,7 +1135,7 @@ fn dispatch(
                 stop_reason,
                 source_ids: completed_source_ids,
             },
-            result_jobs,
+            results,
             events,
         )?;
         if !matches!(waits.completion, Completion::Published) {
@@ -1150,7 +1146,7 @@ fn dispatch(
         let assignment_budget = claim_assignment_budget(
             can_assign,
             capacity.paused,
-            max_outstanding,
+            results.max_outstanding_tasks(),
             live_leases,
             result_jobs,
             capacity.max_new_claims,
@@ -1344,11 +1340,11 @@ fn complete_run(
     frontier: &mut FrontierStore,
     completion: &mut Completion,
     current: CompletedRun,
-    result_jobs: usize,
+    results: &ResultPool,
     events: &mut Vec<Event>,
 ) -> Result<(), Status> {
     let run_id = &context.run_id;
-    if result_jobs == 0 && context.projection_incomplete.swap(false, Ordering::Relaxed) {
+    if results.queued_jobs() == 0 && context.projection_incomplete.swap(false, Ordering::Relaxed) {
         replay_accepted_captures(frontier, run_id, &context.crawl_dir, &context.spool)
             .inspect_err(|_| context.projection_incomplete.store(true, Ordering::Relaxed))
             .map_err(to_status)?;
@@ -1362,7 +1358,10 @@ fn complete_run(
         }
     };
     let completed = frontier
-        .complete_run_if_quiescent(run_id, run.stop_reason, &run.source_ids, result_jobs)
+        .complete_run_if_quiescent(run_id, run.stop_reason, &run.source_ids, || {
+            results.queued_jobs()
+                + usize::from(context.projection_incomplete.load(Ordering::Relaxed))
+        })
         .and_then(|completed| Ok(completed || (repeated && frontier.run_is_completed(run_id)?)));
     match completed {
         Ok(true) => *completion = Completion::RunCommitted(run),
