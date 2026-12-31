@@ -44,7 +44,7 @@ crawl:
 postgres:
   # Official image as a single-instance StatefulSet (see docs/kubernetes.md for why not an operator).
   image: postgres:17
-  # Leave empty to generate one (kept across upgrades), or name a Secret holding a `password` key.
+  # Leave empty to generate one (kept across upgrades and reinstalls), or name a Secret holding a `password` key.
   # Use letters and digits only: the password goes into a connection URL unescaped.
   password: ""
   existingSecret: ""

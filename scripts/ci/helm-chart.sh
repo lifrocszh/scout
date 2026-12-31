@@ -69,4 +69,11 @@ scrape=$(sed -n 's/^  scrape_interval: \([0-9]*\)s$/\1/p' deploy/prometheus/prom
   fail "a finished coordinator stops serving /metrics before its final task count is scraped"
 pass "a finished coordinator serves /metrics until its final task count is scraped"
 
+# --- Postgres Secret ---
+# `helm uninstall` leaves the claim of the Postgres StatefulSet. A new password would not
+# open that database, so the generated one has to stay as well.
+grep -q '^ *helm.sh/resource-policy: keep$' <<<"$(render secret.yaml)" ||
+  fail "helm uninstall deletes the generated Postgres password but not the database"
+pass "the generated Postgres password outlives helm uninstall, as the database does"
+
 echo "helm-chart: PASS"

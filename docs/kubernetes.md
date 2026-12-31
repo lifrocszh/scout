@@ -64,6 +64,18 @@ The coordinator, the index Job and `serve` share one `ReadWriteOnce` volume, so 
 scheduled onto the coordinator's node. For several nodes use a `ReadWriteMany` storage class
 (`persistence.accessMode`).
 
+## Uninstall
+
+`helm uninstall scout` removes the crawl data (the `scout-data` claim), but not the claims of the
+Postgres and Kafka StatefulSets, and not the generated Postgres password, which the kept database
+needs. A reinstall under the same release name and namespace takes them up again. Give it a new
+`crawl.runId`: the database remembers the old run, whose captures are gone. To start from nothing,
+delete what is left after uninstalling:
+
+```bash
+kubectl -n scout delete pvc,secret -l app.kubernetes.io/instance=scout
+```
+
 ## Probes, resources, disruption
 
 | | Liveness | Readiness |
