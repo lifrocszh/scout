@@ -68,13 +68,24 @@ impl FrontierStore {
             .collect()
     }
 
-    /// Acknowledge one relayed event.
+    /// Acknowledge one event that the relay's destination has confirmed.
     pub(crate) fn acknowledge_relayed_event(
         &mut self,
         consumer_id: &str,
         event_id: &str,
     ) -> Result<(), Error> {
-        self.acknowledge_event(consumer_id, event_id)
+        self.client
+            .execute(
+                "INSERT INTO scout_crawl_event_checkpoints(
+                     consumer_id, event_id, acknowledged_at, delivered_at
+                 ) VALUES ($1, $2, clock_timestamp(), clock_timestamp())
+                 ON CONFLICT (consumer_id, event_id) DO UPDATE
+                 SET next_attempt_at = clock_timestamp(), last_error = NULL,
+                     acknowledged_at = clock_timestamp(), delivered_at = clock_timestamp()",
+                &[&consumer_id, &event_id],
+            )
+            .map_err(|error| Error::storage(format!("acknowledge relayed event: {error}")))?;
+        Ok(())
     }
 
     /// Record a failed relay attempt, for `scout events preflight` and operators. The relay

@@ -976,7 +976,7 @@ fn check_consumer_receipts<C: GenericClient>(
                 .map(|batch| batch.quarantine_count);
             db_quarantine.or(recovered) == Some(0)
         });
-        if !valid {
+        if !valid && !delivered_directly(client, consumer, &event.event_id)? {
             blockers.push(format!(
                 "historically required consumer {consumer} lacks a verified downstream receipt for event {}",
                 event.event_id
@@ -984,6 +984,27 @@ fn check_consumer_receipts<C: GenericClient>(
         }
     }
     Ok(())
+}
+
+/// Whether a consumer that never takes exported batches (the Kafka relay) had its destination
+/// confirm the event. One that owns batches needs their receipts whatever its checkpoints say.
+fn delivered_directly<C: GenericClient>(
+    client: &mut C,
+    consumer_id: &str,
+    event_id: &str,
+) -> Result<bool, Error> {
+    client
+        .query_one(
+            "SELECT EXISTS (
+                 SELECT 1 FROM scout_crawl_event_checkpoints
+                 WHERE consumer_id=$1 AND event_id=$2 AND delivered_at IS NOT NULL
+             ) AND NOT EXISTS (
+                 SELECT 1 FROM scout_crawl_event_batches WHERE consumer_id=$1
+             )",
+            &[&consumer_id, &event_id],
+        )
+        .map(|row| row.get(0))
+        .map_err(|error| Error::storage(format!("check direct event delivery: {error}")))
 }
 
 fn load_artifacts<C: GenericClient>(

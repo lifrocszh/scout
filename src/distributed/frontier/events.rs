@@ -567,11 +567,7 @@ impl FrontierStore {
     }
 
     /// Record that `consumer_id` has durably handled `event_id`.
-    pub(super) fn acknowledge_event(
-        &mut self,
-        consumer_id: &str,
-        event_id: &str,
-    ) -> Result<(), Error> {
+    fn acknowledge_event(&mut self, consumer_id: &str, event_id: &str) -> Result<(), Error> {
         self.client
             .execute(
                 "INSERT INTO scout_crawl_event_checkpoints(

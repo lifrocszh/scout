@@ -561,6 +561,18 @@ fn replica_from_kafka_matches_live_snapshot_across_relay_and_reducer_crashes() {
         Some(outbox_events - 1),
         "only the acknowledged event is skipped; the unacknowledged one is sent again"
     );
+    // `events prune` takes this mark, not the acknowledgement, as proof that Kafka has the event.
+    let delivered: i64 = database
+        .query_one(
+            "SELECT count(*) FROM scout_crawl_event_checkpoints AS checkpoint
+             JOIN scout_crawl_events AS event USING (event_id)
+             WHERE event.crawl_run_id = $1 AND checkpoint.consumer_id = 'kafka-relay'
+               AND checkpoint.delivered_at IS NOT NULL",
+            &[&harness.run_id],
+        )
+        .expect("count delivered events")
+        .get(0);
+    assert_eq!(delivered, outbox_events);
     // Relaying again finds nothing to do.
     let again = summary(&harness.relay(false, None), "relay again");
     assert_eq!(again["relayed_events"], 0);

@@ -270,6 +270,19 @@ impl Fixture {
         serde_json::from_slice(&output.stdout).expect("parse preflight JSON")
     }
 
+    fn prune_run(&self, run_id: &str) -> Value {
+        let output = self.scout(&[
+            "events",
+            "prune",
+            "--run-id",
+            run_id,
+            "--execute",
+            "--data-dir",
+            self.data_dir.to_str().unwrap(),
+        ]);
+        json_output(&output, "prune the run's events")
+    }
+
     fn register_required_consumer(&self, consumer_id: &str) {
         let output = self.scout(&[
             "events",
@@ -972,6 +985,94 @@ fn lagging_required_consumer_blocks_event_pruning() {
 
 #[test]
 #[ignore = "requires disposable SCOUT_TEST_DATABASE_URL scout_task15_* database"]
+fn required_relay_releases_an_event_once_it_is_delivered() {
+    let mut fixture = Fixture::new();
+    let run_id = fixture.run_id.clone();
+    let event_id = fixture.seed_aged_completed_event(&run_id, "2010-01-01T00:00:00Z");
+    archive_and_acknowledge_active_required_batches(&mut fixture, &run_id, &event_id);
+    let relay = format!("{}-relay", fixture.consumer_id);
+    fixture.register_required_consumer(&relay);
+
+    // An acknowledgement alone is what `events export` leaves: the event is on local disk only.
+    fixture
+        .database
+        .execute(
+            "INSERT INTO scout_crawl_event_checkpoints(consumer_id,event_id,acknowledged_at)
+             VALUES ($1,$2,clock_timestamp())",
+            &[&relay, &event_id],
+        )
+        .expect("acknowledge without delivery");
+    let blocked = fixture.prune_run(&run_id);
+    assert_eq!(blocked["status"], "blocked", "{blocked}");
+    assert_eq!(
+        blocked["blockers"],
+        json!([format!(
+            "historically required consumer {relay} lacks a verified downstream receipt for event {event_id}"
+        )])
+    );
+
+    // What the relay records once Kafka has the event.
+    fixture
+        .database
+        .execute(
+            "UPDATE scout_crawl_event_checkpoints SET delivered_at=clock_timestamp()
+             WHERE consumer_id=$1 AND event_id=$2",
+            &[&relay, &event_id],
+        )
+        .expect("record delivery");
+    let pruned = fixture.prune_run(&run_id);
+    assert_eq!(pruned["status"], "pruned", "{pruned}");
+    fixture
+        .database
+        .execute(
+            "DELETE FROM scout_analytics_consumers WHERE consumer_id=$1",
+            &[&relay],
+        )
+        .expect("leave no required relay for the other tests");
+}
+
+#[test]
+#[ignore = "requires disposable SCOUT_TEST_DATABASE_URL scout_task15_* database"]
+fn a_consumer_of_exported_batches_needs_its_receipt_even_if_it_also_relayed() {
+    let mut fixture = Fixture::new();
+    let run_id = fixture.run_id.clone();
+    let event_id = fixture.seed_aged_completed_event(&run_id, "2010-01-01T00:00:00Z");
+    let (batch_id, _) = published_batch(&fixture.export(&[]));
+    let archived = fixture.scout(&[
+        "events",
+        "archive",
+        "--batch-id",
+        &batch_id,
+        "--data-dir",
+        fixture.data_dir.to_str().unwrap(),
+    ]);
+    assert_success(&archived, "archive event batch");
+    fixture
+        .database
+        .execute(
+            "UPDATE scout_crawl_event_checkpoints SET delivered_at=clock_timestamp()
+             WHERE consumer_id=$1 AND event_id=$2",
+            &[&fixture.consumer_id, &event_id],
+        )
+        .expect("record a delivery by a relay that borrowed the consumer ID");
+    let report = fixture.prune_run(&run_id);
+    assert_eq!(report["status"], "blocked", "{report}");
+    assert!(
+        report["blockers"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|blocker| {
+                let blocker = blocker.as_str().unwrap();
+                blocker.contains(&fixture.consumer_id)
+                    && blocker.contains("lacks a verified downstream receipt")
+            }),
+        "{report}"
+    );
+}
+
+#[test]
+#[ignore = "requires disposable SCOUT_TEST_DATABASE_URL scout_task15_* database"]
 fn retired_consumer_applies_only_to_events_at_or_before_retirement() {
     let mut fixture = Fixture::new();
     let retired = fixture.scout(&[
@@ -1303,18 +1404,7 @@ fn republishing_a_snapshot_whose_event_was_pruned_changes_nothing() {
         )
         .expect("age the retained history");
     archive_and_acknowledge_active_required_batches(&mut fixture, &run_id, &event_id);
-    let pruned = json_output(
-        &fixture.scout(&[
-            "events",
-            "prune",
-            "--run-id",
-            &run_id,
-            "--execute",
-            "--data-dir",
-            &data_dir,
-        ]),
-        "prune the snapshot event",
-    );
+    let pruned = fixture.prune_run(&run_id);
     assert_eq!(pruned["status"], "pruned", "{pruned}");
     let before = fixture.preflight();
     assert_eq!(before["status"], "replayable", "{before}");

@@ -22,7 +22,9 @@ coverage fingerprint match. Every selected event must retain its payload hash,
 be covered by a clean verified archive batch, and have verified archives for
 all registered body, crawl-manifest, or snapshot artifacts. Active required
 consumer replay windows must be closed, and each historically required
-consumer must have a validated downstream receipt for the event. A retired
+consumer must have a validated downstream receipt for the event. The Kafka
+relay takes no batches, so for it the mark it sets once Kafka has acknowledged
+the event counts instead; a local export never sets that mark. A retired
 required consumer remains applicable to event-history rows recorded before
 retirement; later events do not inherit that consumer's receipt obligation.
 Optional consumer receipts do not block pruning. The imported receipt is

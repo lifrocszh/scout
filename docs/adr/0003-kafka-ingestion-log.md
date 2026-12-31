@@ -78,7 +78,9 @@ workers --gRPC--> coordinator --1 tx--> Postgres (result + outbox event)
    optional outbox consumer; registering it as required
    (`scout events consumer-register --consumer-id kafka-relay --required`) keeps
    `scout events prune` from deleting events it has not relayed. That is an operator's choice,
-   because a required consumer that never runs again blocks pruning.
+   because a required consumer that never runs again blocks pruning. The relay marks each event
+   as delivered once Kafka has acknowledged it, and pruning accepts that mark where a consumer
+   of exported batches needs an ingestion receipt.
 4. **The reducer stores offsets beside its effects.** `scout kafka reduce` writes each body to a
    content-addressed file, inserts the capture into its own capture spool (an idempotent insert),
    then records the event ID and the next offset in a SQLite state file in the same directory.

@@ -273,6 +273,8 @@ docker compose logs kafka-reducer | tail -n 1   # JSON summary: "parity": true, 
   (`scripts/ci/compose-kafka-checks.sh`).
 - **Pruning.** To keep `scout events prune` from deleting events the relay has not sent, register
   it as a required consumer: `scout events consumer-register --consumer-id kafka-relay --required`.
+  An event the relay has sent no longer waits for it; the other
+  [pruning conditions](docs/databricks/analytics-pruning.md) still apply.
 
 ## Run on Kubernetes
 
