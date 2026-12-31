@@ -439,7 +439,11 @@ impl FrontierStore {
             alias_count: snapshot.alias_count,
             passage_count: snapshot.passage_count,
         });
-        insert_event(&mut tx, &event, &snapshot.snapshot_id)?;
+        // Captures and completion need an active run and pruning a completed one, so only this
+        // event can be sent again after it was pruned.
+        if !was_pruned(&mut tx, &event)? {
+            insert_event(&mut tx, &event, &snapshot.snapshot_id)?;
+        }
         tx.commit()
             .map_err(|error| Error::storage(format!("commit snapshot publication: {error}")))?;
         Ok(true)
@@ -673,9 +677,7 @@ fn insert_event(
     event: &CrawlEvent,
     dedupe_key: &str,
 ) -> Result<(), Error> {
-    let payload = serde_json::to_string(event)
-        .map_err(|error| Error::storage(format!("serialize Crawl event: {error}")))?;
-    let payload_sha256 = sha256_hex(payload.as_bytes());
+    let (payload, payload_sha256) = event_payload(event)?;
     let inserted = tx
         .execute(
             "INSERT INTO scout_crawl_events(
@@ -710,11 +712,46 @@ fn insert_event(
                 .as_deref()
                 .is_some_and(|stored| stored != payload_sha256)
         {
-            return Err(Error::storage(format!(
-                "Crawl event identity {:?} was reused with conflicting content",
-                event.event_id()
-            )));
+            return Err(identity_conflict(event));
         }
     }
     Ok(())
+}
+
+/// Whether `event` was persisted before and only its retained history is left. Inserting it again
+/// would count it twice in the run's history ledger.
+fn was_pruned(tx: &mut Transaction<'_>, event: &CrawlEvent) -> Result<bool, Error> {
+    let retained = tx
+        .query_opt(
+            "SELECT history.payload_sha256 FROM scout_crawl_event_history AS history
+             WHERE history.event_id = $1 AND NOT EXISTS (
+                 SELECT 1 FROM scout_crawl_events AS event
+                 WHERE event.event_id = history.event_id
+             )",
+            &[&event.event_id()],
+        )
+        .map_err(|error| Error::database("read retained Crawl event history", &error))?;
+    let Some(retained) = retained else {
+        return Ok(false);
+    };
+    let retained_sha256: Option<String> = retained.get(0);
+    let (_, payload_sha256) = event_payload(event)?;
+    if retained_sha256.is_some_and(|retained| retained != payload_sha256) {
+        return Err(identity_conflict(event));
+    }
+    Ok(true)
+}
+
+fn event_payload(event: &CrawlEvent) -> Result<(String, String), Error> {
+    let payload = serde_json::to_string(event)
+        .map_err(|error| Error::storage(format!("serialize Crawl event: {error}")))?;
+    let payload_sha256 = sha256_hex(payload.as_bytes());
+    Ok((payload, payload_sha256))
+}
+
+fn identity_conflict(event: &CrawlEvent) -> Error {
+    Error::storage(format!(
+        "Crawl event identity {:?} was reused with conflicting content",
+        event.event_id()
+    ))
 }

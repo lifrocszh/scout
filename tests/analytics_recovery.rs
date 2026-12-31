@@ -1222,3 +1222,112 @@ fn batch_target_resumes_partial_unlink_without_deleting_sibling_copy() {
         "batch-target prune preserves sibling batch copy"
     );
 }
+
+#[test]
+#[ignore = "requires disposable SCOUT_TEST_DATABASE_URL scout_task15_* database"]
+fn republishing_a_snapshot_whose_event_was_pruned_changes_nothing() {
+    let mut fixture = Fixture::new();
+    let (origin, server) = fixture_http_server();
+    let config = fixture.data_dir.join("sources.toml");
+    fs::write(
+        &config,
+        format!(
+            "schema_version = \"scout.sources.v1\"\ncontact_url = \"https://example.invalid/scout\"\nuser_agent = \"Task15Fixture/1.0\"\npage_target = 1\n\n[[sources]]\nsource_id = \"fixture\"\nseeds = [\"{origin}/\"]\nallowed_origins = [\"{origin}\"]\npath_prefixes = [\"/\"]\n"
+        ),
+    )
+    .expect("write isolated local Crawl config");
+    let data_dir = fixture.data_dir.to_str().unwrap().to_owned();
+    let config = config.to_str().unwrap().to_owned();
+    let crawl = fixture.scout(&["crawl", "--config", &config, "--data-dir", &data_dir]);
+    server.join().expect("finish local Crawl fixture server");
+    assert_success(&crawl, "crawl allowlisted local fixture");
+    let manifest: Value = serde_json::from_slice(
+        &fs::read(only_child_dir(&fixture.data_dir.join("crawls")).join("crawl-manifest.json"))
+            .unwrap(),
+    )
+    .unwrap();
+    fixture.run_id = manifest["run_id"].as_str().unwrap().to_owned();
+    let run_id = fixture.run_id.clone();
+    fixture
+        .database
+        .execute(
+            "INSERT INTO scout_crawl_runs(
+                 crawl_run_id,config_digest,status,completed_at,stop_reason
+             ) VALUES ($1,$2,'completed',clock_timestamp(),'fixture')",
+            &[&run_id, &manifest["source_config_sha256"].as_str().unwrap()],
+        )
+        .expect("register the sealed crawl as a completed distributed run");
+    // A distributed crawl's log ends with this event; its materialization logs under another run.
+    let log_path = fixture
+        .data_dir
+        .join("logs")
+        .join(format!("{run_id}.jsonl"));
+    let log = fs::read_to_string(&log_path).unwrap();
+    let last = log.find("\"event\":\"crawl.concurrency\"").unwrap();
+    let end = last + log[last..].find('\n').unwrap() + 1;
+    fs::write(&log_path, &log[..end]).unwrap();
+    let publish = [
+        "crawl",
+        "--config",
+        &config,
+        "--data-dir",
+        &data_dir,
+        "--materialize-spool",
+        &run_id,
+    ];
+    assert_success(&fixture.scout(&publish), "publish the sealed snapshot");
+
+    // Age the event past every replay window, in the history ledger too.
+    let event_id: String = fixture
+        .database
+        .query_one(
+            "UPDATE scout_crawl_events SET created_at='2010-01-01T00:00:00Z'
+             WHERE crawl_run_id=$1 RETURNING event_id",
+            &[&run_id],
+        )
+        .expect("the snapshot event is the only one")
+        .get(0);
+    fixture
+        .database
+        .execute(
+            "WITH aged AS (
+                 UPDATE scout_crawl_event_history SET created_at='2010-01-01T00:00:00Z'
+                 WHERE event_id=$1 RETURNING *
+             )
+             UPDATE scout_crawl_run_history AS run
+             SET expected_event_coverage=scout_event_history_fingerprint(
+                 aged.event_id,aged.event_type,aged.schema_version,aged.dedupe_key,
+                 aged.payload_sha256,aged.created_at
+             ) FROM aged WHERE run.crawl_run_id=aged.crawl_run_id",
+            &[&event_id],
+        )
+        .expect("age the retained history");
+    archive_and_acknowledge_active_required_batches(&mut fixture, &run_id, &event_id);
+    let pruned = json_output(
+        &fixture.scout(&[
+            "events",
+            "prune",
+            "--run-id",
+            &run_id,
+            "--execute",
+            "--data-dir",
+            &data_dir,
+        ]),
+        "prune the snapshot event",
+    );
+    assert_eq!(pruned["status"], "pruned", "{pruned}");
+    let before = fixture.preflight();
+    assert_eq!(before["status"], "replayable", "{before}");
+
+    assert_success(&fixture.scout(&publish), "publish the snapshot again");
+    assert_eq!(fixture.preflight(), before);
+    let live: i64 = fixture
+        .database
+        .query_one(
+            "SELECT count(*) FROM scout_crawl_events WHERE crawl_run_id=$1",
+            &[&run_id],
+        )
+        .unwrap()
+        .get(0);
+    assert_eq!(live, 0, "a pruned event must not come back");
+}
