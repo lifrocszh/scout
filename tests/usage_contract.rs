@@ -1047,3 +1047,81 @@ fn source_filter_applies_before_the_candidate_cut() {
         assert!(search(mode, Some("unknown")).is_empty(), "{mode}");
     }
 }
+
+#[test]
+fn health_checks_answer_while_clients_are_silent_or_searches_overload_the_server() {
+    let data_dir = widget_generation("health");
+    let address = free_address();
+    let _serve = ServeProcess::start(data_dir.path(), &address);
+    wait_for_health(&address);
+    let assert_healthy = |situation: &str| {
+        for path in ["/v1/healthz", "/v1/readyz"] {
+            let started = Instant::now();
+            let response = http_json(&address, "GET", path, b"");
+            assert!(
+                matches!(response, Ok((200, _))),
+                "{path} with {situation}: {response:?}"
+            );
+            assert!(
+                started.elapsed() < Duration::from_secs(2),
+                "{path} took {:?} with {situation}",
+                started.elapsed()
+            );
+        }
+    };
+
+    let silent = (0..8)
+        .map(|_| TcpStream::connect(&address).expect("open silent connection"))
+        .collect::<Vec<_>>();
+    assert_healthy("silent clients");
+    drop(silent);
+
+    // One search runs and one waits; the others are told to retry.
+    let query = (0..1_500)
+        .map(|number| format!("w{number}"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    let request = serde_json::to_vec(&json!({"query": query, "mode": "hybrid"}))
+        .expect("serialize search request");
+    let stop = std::sync::atomic::AtomicBool::new(false);
+    let statuses = thread::scope(|scope| {
+        let clients = (0..8)
+            .map(|_| {
+                scope.spawn(|| {
+                    let mut statuses = Vec::new();
+                    while !stop.load(Ordering::Relaxed) {
+                        let (status, response) =
+                            http_json(&address, "POST", "/v1/search", &request)
+                                .expect("search response");
+                        if status != 200 {
+                            assert_error(
+                                &response,
+                                "overloaded",
+                                "serving capacity reached; retry later",
+                            );
+                        }
+                        statuses.push(status);
+                    }
+                    statuses
+                })
+            })
+            .collect::<Vec<_>>();
+        let checks = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            for _ in 0..20 {
+                assert_healthy("overlapping searches");
+                thread::sleep(Duration::from_millis(50));
+            }
+        }));
+        stop.store(true, Ordering::Relaxed);
+        let statuses = clients
+            .into_iter()
+            .flat_map(|client| client.join().expect("join search client"))
+            .collect::<Vec<_>>();
+        if let Err(panic) = checks {
+            std::panic::resume_unwind(panic);
+        }
+        statuses
+    });
+    assert!(statuses.contains(&200), "no search was answered");
+    assert!(statuses.contains(&503), "the server never reached capacity");
+}

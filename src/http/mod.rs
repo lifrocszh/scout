@@ -27,13 +27,16 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::sync::{
     Arc, Mutex,
-    mpsc::{self, TrySendError},
+    mpsc::{self, Receiver, SyncSender},
 };
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 const SERVE_ACTIVE_WORKERS: usize = 1;
-const SERVE_CONNECTION_QUEUE_CAPACITY: usize = 1;
+const SERVE_REQUEST_QUEUE_CAPACITY: usize = 1;
+/// Connections being read, answered or written at once. Each has its own thread.
+const SERVE_MAX_CONNECTIONS: usize = 64;
+const SERVE_RESPONSE_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const SERVE_OVERLOAD_REQUEST_READ_TIMEOUT: Duration = Duration::from_millis(250);
 
 pub(crate) fn run_serve(cli: &Cli) -> i32 {
@@ -107,42 +110,106 @@ pub(crate) fn run_serve(cli: &Cli) -> i32 {
         .unwrap_or_else(|_| bind.clone());
     println!("scout serve listening on http://{bound}");
     let worker_state = state.clone();
-    let worker_access = access.clone();
-    let (connection_tx, connection_rx) =
-        mpsc::sync_channel::<TcpStream>(SERVE_CONNECTION_QUEUE_CAPACITY);
-    if let Err(error) = thread::Builder::new()
-        .name("scout-http-worker-0".into())
-        .spawn(move || {
-            for stream in connection_rx {
-                handle_http_connection(stream, &worker_state, worker_access.clone());
-            }
-        })
-    {
-        let error = Error::storage(format!("start HTTP worker: {error}"));
-        report_error(cli, &error);
-        return error.exit_code;
-    }
-    for incoming in listener.incoming() {
-        let Ok(stream) = incoming else { continue };
-        match connection_tx.try_send(stream) {
-            Ok(()) => {}
-            Err(TrySendError::Full(stream) | TrySendError::Disconnected(stream)) => {
-                reject_overloaded(stream, &state.data_dir, access.clone());
-            }
+    let queue = match RequestQueue::start(move |request| worker_state.answer(request)) {
+        Ok(queue) => queue,
+        Err(error) => {
+            let error = Error::storage(format!("start HTTP worker: {error}"));
+            report_error(cli, &error);
+            return error.exit_code;
         }
+    };
+    // Every connection thread holds a clone, so the count is right however a thread ends.
+    let connections = Arc::new(());
+    for incoming in listener.incoming() {
+        let Ok(mut stream) = incoming else { continue };
+        if Arc::strong_count(&connections) > SERVE_MAX_CONNECTIONS {
+            // Consume a complete, promptly delivered request before closing the socket.
+            // This keeps TCP from resetting a client that is still sending its small body.
+            let _ =
+                read_http_request_with_timeout(&mut stream, SERVE_OVERLOAD_REQUEST_READ_TIMEOUT);
+            reject_overloaded(stream, "UNKNOWN", "-", &state.data_dir, access.clone());
+            continue;
+        }
+        let connection = connections.clone();
+        let (state, queue, access) = (state.clone(), queue.clone(), access.clone());
+        // Without a thread for it, the connection is closed.
+        let _ = thread::Builder::new()
+            .name("scout-http-connection".into())
+            .spawn(move || {
+                let _connection = connection;
+                handle_http_connection(stream, &state, &queue, access);
+            });
     }
     0
 }
 
+struct HttpRequest {
+    method: String,
+    target: String,
+    body: Vec<u8>,
+}
+
+impl HttpRequest {
+    fn path(&self) -> &str {
+        self.target.split('?').next().unwrap_or(&self.target)
+    }
+
+    /// Health checks say whether the process works, not whether it has capacity left.
+    fn is_health_check(&self) -> bool {
+        self.method == "GET" && matches!(self.path(), "/v1/healthz" | "/v1/readyz")
+    }
+}
+
+/// The one worker that answers requests, and the bounded queue in front of it. It never touches a
+/// socket, so a client that sends or reads slowly cannot hold it up.
+#[derive(Clone)]
+struct RequestQueue {
+    requests: SyncSender<QueuedRequest>,
+    worker: Arc<JoinHandle<()>>,
+}
+
+struct QueuedRequest {
+    request: Arc<HttpRequest>,
+    answer: mpsc::Sender<Result<Value, Error>>,
+}
+
+impl RequestQueue {
+    fn start(
+        answer: impl Fn(&HttpRequest) -> Result<Value, Error> + Send + 'static,
+    ) -> io::Result<Self> {
+        let (requests, queued) = mpsc::sync_channel::<QueuedRequest>(SERVE_REQUEST_QUEUE_CAPACITY);
+        let worker = thread::Builder::new()
+            .name("scout-http-worker-0".into())
+            .spawn(move || {
+                for next in queued {
+                    let _ = next.answer.send(answer(&next.request));
+                }
+            })?;
+        Ok(Self {
+            requests,
+            worker: Arc::new(worker),
+        })
+    }
+
+    /// `None` when the worker and the queue are taken.
+    fn submit(&self, request: &Arc<HttpRequest>) -> Option<Receiver<Result<Value, Error>>> {
+        let (answer, answered) = mpsc::channel();
+        let queued = QueuedRequest {
+            request: request.clone(),
+            answer,
+        };
+        self.requests.try_send(queued).ok().map(|()| answered)
+    }
+}
+
 fn reject_overloaded(
     mut stream: TcpStream,
+    method: &str,
+    target: &str,
     data_dir: &std::path::Path,
     access_log: Option<Arc<Mutex<Option<File>>>>,
 ) {
     let peer = stream.peer_addr().ok();
-    // Consume a complete, promptly delivered request before closing the socket.
-    // This keeps TCP from resetting a client that is still sending its small body.
-    let _ = read_http_request_with_timeout(&mut stream, SERVE_OVERLOAD_REQUEST_READ_TIMEOUT);
     let request_id = new_run_id();
     let error = Error {
         code: "overloaded".into(),
@@ -151,10 +218,9 @@ fn reject_overloaded(
     };
     let body =
         serde_json::to_vec(&error_envelope(&error, &request_id)).unwrap_or_else(|_| b"{}".to_vec());
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(1)));
-    let _ = write_http_response(&mut stream, 503, &body);
+    let _ = write_http_response(&mut stream, 503, &body, Duration::from_secs(1));
     metrics::HTTP_REQUESTS.inc(&["overloaded", "503"]);
-    write_access_log(access_log, peer, "UNKNOWN", "-", 503, body.len());
+    write_access_log(access_log, peer, method, target, 503, body.len());
     if let Ok(mut events) = Events::open(data_dir, &request_id, "serve") {
         events.emit(
             "serve.request_rejected",
@@ -164,7 +230,7 @@ fn reject_overloaded(
                 "reason": "capacity_reached",
                 "status": 503,
                 "active_workers": SERVE_ACTIVE_WORKERS,
-                "queued_connections": SERVE_CONNECTION_QUEUE_CAPACITY,
+                "queued_connections": SERVE_REQUEST_QUEUE_CAPACITY,
             }),
         );
     }
@@ -182,6 +248,20 @@ struct CachedGeneration {
 }
 
 impl ServingState {
+    fn answer(&self, request: &HttpRequest) -> Result<Value, Error> {
+        match (request.method.as_str(), request.path()) {
+            ("GET", "/v1/healthz") => Ok(json!({"status": "ok"})),
+            ("GET", "/v1/readyz") => ready_response(self),
+            ("GET", "/v1/generation") => generation_response(self),
+            ("POST", "/v1/search") => search_response(self, &request.body),
+            _ => Err(Error {
+                code: "not_found".into(),
+                message: "route not found".into(),
+                exit_code: 1,
+            }),
+        }
+    }
+
     fn active_generation(&self) -> Result<Arc<ActiveGeneration>, Error> {
         let pointer = read_pointer(&self.data_dir, "CURRENT").ok().flatten();
         let mut cached = self
@@ -218,26 +298,42 @@ impl ServingState {
 fn handle_http_connection(
     mut stream: TcpStream,
     state: &ServingState,
+    queue: &RequestQueue,
     access_log: Option<Arc<Mutex<Option<File>>>>,
 ) {
     let peer = stream.peer_addr().ok();
-    let (method, target, body) = match read_http_request(&mut stream) {
-        Ok(request) => request,
+    let request = match read_http_request(&mut stream) {
+        Ok((method, target, body)) => Arc::new(HttpRequest {
+            method,
+            target,
+            body,
+        }),
         Err(_) => return,
     };
-    let path = target.split('?').next().unwrap_or(&target).to_string();
-    let request_id = new_run_id();
-    let result = match (method.as_str(), path.as_str()) {
-        ("GET", "/v1/healthz") => Ok(json!({"status": "ok"})),
-        ("GET", "/v1/readyz") => ready_response(state),
-        ("GET", "/v1/generation") => generation_response(state),
-        ("POST", "/v1/search") => search_response(state, &body),
-        _ => Err(Error {
-            code: "not_found".into(),
-            message: "route not found".into(),
-            exit_code: 1,
-        }),
+    let HttpRequest {
+        method,
+        target,
+        body,
+    } = request.as_ref();
+    let path = request.path();
+    let result = if request.is_health_check() {
+        if queue.worker.is_finished() {
+            // The worker only ends by a panic. Nothing but a restart brings it back.
+            Err(Error::not_ready("the HTTP worker has stopped"))
+        } else {
+            state.answer(&request)
+        }
+    } else {
+        let Some(answered) = queue.submit(&request) else {
+            reject_overloaded(stream, method, target, &state.data_dir, access_log);
+            return;
+        };
+        match answered.recv() {
+            Ok(result) => result,
+            Err(_) => return,
+        }
     };
+    let request_id = new_run_id();
     let (status, response_body) = match result {
         Ok(value) => (200, value),
         Err(error) => (
@@ -246,9 +342,14 @@ fn handle_http_connection(
         ),
     };
     let body_bytes = serde_json::to_vec(&response_body).unwrap_or_else(|_| b"{}".to_vec());
-    let _ = write_http_response(&mut stream, status, &body_bytes);
-    metrics::HTTP_REQUESTS.inc(&[route_label(&method, &path), &status.to_string()]);
-    write_access_log(access_log, peer, &method, &target, status, body_bytes.len());
+    let _ = write_http_response(
+        &mut stream,
+        status,
+        &body_bytes,
+        SERVE_RESPONSE_WRITE_TIMEOUT,
+    );
+    metrics::HTTP_REQUESTS.inc(&[route_label(method, path), &status.to_string()]);
+    write_access_log(access_log, peer, method, target, status, body_bytes.len());
     if let Ok(mut events) = Events::open(&state.data_dir, &request_id, "serve") {
         let event = if path == "/v1/search" {
             "search.completed"
@@ -263,8 +364,8 @@ fn handle_http_connection(
                 "method": method,
                 "path": path,
                 "status": status,
-                "query_hash": if path == "/v1/search" { search_query_hash(&body) } else { Value::Null },
-                "query_length": if path == "/v1/search" { search_query_length(&body) } else { 0 },
+                "query_hash": if path == "/v1/search" { search_query_hash(body) } else { Value::Null },
+                "query_length": if path == "/v1/search" { search_query_length(body) } else { 0 },
             }),
         );
     }
@@ -454,7 +555,14 @@ fn read_request_chunk(
     stream.read(chunk)
 }
 
-fn write_http_response(stream: &mut TcpStream, status: u16, body: &[u8]) -> io::Result<()> {
+/// Write the whole response within `timeout`, however slowly the client reads it.
+fn write_http_response(
+    stream: &mut TcpStream,
+    status: u16,
+    body: &[u8],
+    timeout: Duration,
+) -> io::Result<()> {
+    let deadline = Instant::now() + timeout;
     let reason = match status {
         200 => "OK",
         400 => "Bad Request",
@@ -462,12 +570,30 @@ fn write_http_response(stream: &mut TcpStream, status: u16, body: &[u8]) -> io::
         503 => "Service Unavailable",
         _ => "Internal Server Error",
     };
-    write!(
-        stream,
+    let mut response = format!(
         "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
         body.len()
-    )?;
-    stream.write_all(body)
+    )
+    .into_bytes();
+    response.extend_from_slice(body);
+    let mut pending = response.as_slice();
+    while !pending.is_empty() {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "HTTP response deadline exceeded",
+            ));
+        }
+        stream.set_write_timeout(Some(remaining))?;
+        match stream.write(pending) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(written) => pending = &pending[written..],
+            Err(error) if error.kind() == io::ErrorKind::Interrupted => {}
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
 }
 
 fn write_access_log(
@@ -509,4 +635,86 @@ fn search_query_length(body: &[u8]) -> usize {
     serde_json::from_slice::<SearchRequest>(body)
         .map(|request| request.query.chars().count())
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// More than the socket buffers of both ends can take.
+    const LARGE_RESPONSE_BYTES: usize = 32 * 1024 * 1024;
+
+    fn connected() -> (TcpStream, TcpStream) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let client = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        (client, listener.accept().unwrap().0)
+    }
+
+    #[test]
+    fn a_response_has_one_deadline_however_slowly_it_is_read() {
+        let (mut client, mut server) = connected();
+        let reader = thread::spawn(move || {
+            let mut chunk = [0_u8; 64 * 1024];
+            // Always some progress, so no single write ever times out.
+            while client.read(&mut chunk).is_ok_and(|count| count > 0) {
+                thread::sleep(Duration::from_millis(20));
+            }
+        });
+        let started = Instant::now();
+
+        let written = write_http_response(
+            &mut server,
+            200,
+            &vec![b'x'; LARGE_RESPONSE_BYTES],
+            Duration::from_millis(500),
+        );
+
+        assert!(written.is_err(), "the slow client got the whole response");
+        assert!(
+            started.elapsed() < Duration::from_secs(3),
+            "gave up after {:?}",
+            started.elapsed()
+        );
+        server.shutdown(std::net::Shutdown::Both).unwrap();
+        drop(server);
+        reader.join().unwrap();
+    }
+
+    #[test]
+    fn a_client_that_does_not_read_holds_up_nobody() {
+        let data_dir = std::env::temp_dir().join(format!("scout-http-{}", new_run_id()));
+        let state = Arc::new(ServingState {
+            data_dir: data_dir.clone(),
+            active_generation: Mutex::new(None),
+        });
+        let queue = RequestQueue::start(|_| Ok(json!("x".repeat(LARGE_RESPONSE_BYTES)))).unwrap();
+        let search = || {
+            let (mut client, server) = connected();
+            client
+                .write_all(b"POST /v1/search HTTP/1.1\r\n\r\n")
+                .unwrap();
+            let (state, queue) = (state.clone(), queue.clone());
+            let connection =
+                thread::spawn(move || handle_http_connection(server, &state, &queue, None));
+            (client, connection)
+        };
+        let (stalled, stalled_connection) = search();
+        // The response has started, so the server is now writing to a client that never reads.
+        stalled.peek(&mut [0_u8]).unwrap();
+
+        let (mut client, connection) = search();
+        client
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).unwrap();
+
+        assert!(response.starts_with(b"HTTP/1.1 200 OK"));
+        assert!(response.len() > LARGE_RESPONSE_BYTES);
+        connection.join().unwrap();
+        assert!(!stalled_connection.is_finished());
+        drop(stalled);
+        stalled_connection.join().unwrap();
+        std::fs::remove_dir_all(data_dir).unwrap();
+    }
 }

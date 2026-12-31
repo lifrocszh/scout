@@ -156,6 +156,10 @@ Modes are `keyword`, `semantic`, and `hybrid`. Results group matching passages b
 the page URL, title, heading, and snippet. Other endpoints: `GET /v1/healthz`, `GET /v1/readyz`,
 and `GET /v1/generation`.
 
+`serve` answers one request at a time and lets one more wait; the next gets `503` with the code
+`overloaded` and should be retried. `/v1/healthz` and `/v1/readyz` do not count and answer at any
+load. A client has 5 seconds to send its request and 10 seconds to read the response.
+
 ### Keyword queries
 
 The query is plain text. `keyword` search, and the keyword half of `hybrid`, match its words
