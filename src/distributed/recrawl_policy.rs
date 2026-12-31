@@ -1654,7 +1654,7 @@ fn validate_provisional_review_ready(tx: &mut Transaction<'_>, run_id: &str) -> 
     let ready: bool = tx
         .query_one(
             "SELECT run.status='completed' AND EXISTS (
-             SELECT 1 FROM scout_crawl_events AS event
+             SELECT 1 FROM scout_crawl_event_history AS event
              WHERE event.crawl_run_id=run.crawl_run_id
                AND event.event_type='corpus_snapshot_published'
          )
@@ -2038,5 +2038,56 @@ mod tests {
         assert_eq!(reserved.unwrap(), HashSet::new());
         assert_eq!(configured.unwrap_err().code, "not_ready");
         assert_eq!(claimed_by, Some(first_run));
+    }
+
+    #[test]
+    #[ignore = "requires a disposable PostgreSQL database in SCOUT_TEST_DATABASE_URL"]
+    fn postgres_provisional_review_accepts_a_pruned_snapshot_event() {
+        let database_url = std::env::var("SCOUT_TEST_DATABASE_URL")
+            .expect("set SCOUT_TEST_DATABASE_URL to a disposable PostgreSQL database");
+        let mut frontier = FrontierStore::connect(&database_url).unwrap();
+        frontier.apply_migrations().unwrap();
+        let run_id = new_run_id();
+        let digest = sha256_hex(run_id.as_bytes());
+        frontier.ensure_run(&run_id, &digest).unwrap();
+        let mut store = RecrawlPolicyStore::connect(&database_url).unwrap();
+        // Rolled back at the end.
+        let mut tx = store.client.transaction().unwrap();
+        tx.execute(
+            "UPDATE scout_crawl_runs SET status='completed', completed_at=clock_timestamp(),
+                 stop_reason='test' WHERE crawl_run_id=$1",
+            &[&run_id],
+        )
+        .unwrap();
+        assert_eq!(
+            validate_provisional_review_ready(&mut tx, &run_id)
+                .unwrap_err()
+                .code,
+            "not_ready"
+        );
+        let payload = r#"{"event_type":"corpus_snapshot_published","data":{}}"#;
+        tx.execute(
+            "INSERT INTO scout_crawl_events(event_id, crawl_run_id, event_type, schema_version,
+                 dedupe_key, payload_json, payload_sha256)
+             VALUES ($1, $1, 'corpus_snapshot_published', 1, 'snapshot', $2, $3)",
+            &[&run_id, &payload, &sha256_hex(payload.as_bytes())],
+        )
+        .unwrap();
+        validate_provisional_review_ready(&mut tx, &run_id).unwrap();
+        // `scout events prune` deletes the row and keeps its history.
+        tx.execute(
+            "DELETE FROM scout_crawl_events WHERE event_id=$1",
+            &[&run_id],
+        )
+        .unwrap();
+        validate_provisional_review_ready(&mut tx, &run_id).unwrap();
+        drop(tx);
+        store
+            .client
+            .execute(
+                "DELETE FROM scout_crawl_runs WHERE crawl_run_id = $1",
+                &[&run_id],
+            )
+            .unwrap();
     }
 }
