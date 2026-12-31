@@ -18,8 +18,8 @@ itself.
 ### What a log adds
 
 - **Replay.** A Kafka topic keeps every accepted result, body included, for its retention period.
-  A new consumer, or a rebuilt one, reads from offset 0 and reproduces a Corpus snapshot with no
-  HTTP fetch and no access to Postgres or the coordinator's volume.
+  A new consumer, or a rebuilt one, reads from the oldest kept record and reproduces a Corpus
+  snapshot of any run the log still holds, with no HTTP fetch and no access to Postgres or the coordinator's volume.
 - **Fan-out.** Each consumer tracks its own offsets. Adding the lakehouse (#14) or a second
   replica costs no extra Postgres reads and no new outbox checkpoint table rows per event.
 - **Backpressure isolation.** A slow consumer only grows its own lag. The crawl, the coordinator

@@ -1,5 +1,5 @@
 //! A small synchronous view of one Kafka cluster: create topics, produce one keyed record, fetch
-//! a partition from an offset, read high watermarks.
+//! a partition from an offset, read the bounds of what a partition holds.
 //!
 //! The rest of Scout is synchronous (blocking Postgres, SQLite), so this owns a current-thread
 //! Tokio runtime and blocks on the async `rskafka` client. Every call has a deadline: a broker
@@ -186,6 +186,16 @@ impl Log {
             &self.runtime,
             "read a Kafka high watermark",
             client.get_offset(OffsetAt::Latest),
+        )
+    }
+
+    /// The oldest offset the log still holds: retention drops records from the start.
+    pub(crate) fn earliest_offset(&mut self, topic: &str, partition: i32) -> Result<i64, Error> {
+        let client = self.partition(topic, partition)?;
+        block(
+            &self.runtime,
+            "read the earliest Kafka offset",
+            client.get_offset(OffsetAt::Earliest),
         )
     }
 

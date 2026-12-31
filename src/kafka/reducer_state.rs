@@ -73,6 +73,37 @@ impl ReducerState {
         Ok(Self { connection })
     }
 
+    /// Take up a partition whose oldest kept record is `earliest`: a run without an offset starts
+    /// there. An offset before it means that retention dropped records this run never read; going
+    /// on would build a snapshot with captures missing, so that is an error.
+    pub(super) fn resume(
+        &mut self,
+        run_id: &str,
+        topic: &str,
+        partition: i32,
+        earliest: i64,
+    ) -> Result<(), Error> {
+        self.connection
+            .execute(
+                "INSERT OR IGNORE INTO run_offsets(crawl_run_id, topic, partition, next_offset)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![run_id, topic, partition, earliest],
+            )
+            .map_err(|error| Error::storage(format!("start reducer offset: {error}")))?;
+        let next = self.next_offset(run_id, topic, partition)?;
+        if next < earliest {
+            return Err(Error::safety(format!(
+                "{topic} partition {partition}: this replica stopped at offset {next}, but offsets \
+                 {next} to {} are no longer in the log (Kafka retention); they may hold captures of \
+                 {run_id}, so rebuild it in an empty --data-dir, which works only while the log \
+                 still holds the whole run",
+                earliest - 1
+            )));
+        }
+        Ok(())
+    }
+
+    /// The next offset to read; 0 before `resume`.
     pub(super) fn next_offset(
         &self,
         run_id: &str,
@@ -313,6 +344,33 @@ mod tests {
         state.record_result(at(1), "e1", "run-a", 1).unwrap();
         assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 2);
         assert_eq!(state.next_offset("run-b", "t", 1).unwrap(), 0);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn a_run_starts_at_the_oldest_kept_record_and_refuses_a_gap() {
+        let dir = temp_dir("retention");
+        let mut state = ReducerState::open(&dir).expect("open");
+        // Retention already dropped offsets 0 to 6.
+        state.resume("run-a", "t", 1, 7).unwrap();
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 7);
+        let at = Position {
+            topic: "t",
+            partition: 1,
+            offset: 9,
+        };
+        state.record_result(at, "e1", "run-a", 1).unwrap();
+        // It drops what was read, up to the next offset: nothing is lost.
+        state.resume("run-a", "t", 1, 10).unwrap();
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 10);
+        // It drops offsets 10 and 11, which the run has not read.
+        let error = state.resume("run-a", "t", 1, 12).unwrap_err();
+        assert!(
+            error.message.contains("offsets 10 to 11 are no longer"),
+            "{}",
+            error.message
+        );
+        assert_eq!(state.next_offset("run-a", "t", 1).unwrap(), 10);
         let _ = std::fs::remove_dir_all(dir);
     }
 

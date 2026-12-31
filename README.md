@@ -263,7 +263,7 @@ docker compose logs kafka-reducer | tail -n 1   # JSON summary: "parity": true, 
 - **Reducer** (`scout kafka reduce --follow`): rebuilds the capture spool and the snapshot from
   Kafka alone (no Postgres, no fetches) into the `kafka-replica` volume. It exits 0 when the
   snapshot equals the live one, 1 when it does not. Offsets are stored with its output, so a
-  restart resumes; a fresh `--data-dir` replays from offset 0.
+  restart resumes; a fresh `--data-dir` replays from the oldest record the log still holds.
 - **Backpressure.** `SCOUT_KAFKA_RECORD_DELAY_MS=700 docker compose --profile kafka --profile obs up`
   slows the reducer down; the "Kafka ingestion log" row in Grafana shows its lag rising and
   draining while the crawl finishes at full speed.

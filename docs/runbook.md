@@ -358,6 +358,10 @@ stops a crawl; they only delay the replica.
 - **Consumer lag grows** (`scout_kafka_consumer_lag_records` rising): the reducer is slow or
   stopped. A restart resumes from its recorded offsets. To rebuild from scratch, give it an empty
   `--data-dir` (Compose: `docker compose rm -sf kafka-reducer && docker volume rm scout_kafka-replica`).
+- **"offsets N to M are no longer in the log"**: the reducer was stopped for longer than Kafka's
+  retention (168 hours by default) and records it had not read are gone. It stops instead of
+  sealing a snapshot with captures missing. An empty `--data-dir` helps only while the log still
+  holds the whole run; if it does not, use the live snapshot.
 - **The reducer exits 1, "differs from the live snapshot"** (`scout_kafka_snapshot_parity` 0):
   the log and the live snapshot disagree. Compare `replica_snapshot_id` and `live_snapshot_id` in
   its JSON summary, then diff `corpora/<id>/pages.jsonl` of both. Treat it as a bug: the live

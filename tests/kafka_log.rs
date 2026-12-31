@@ -8,7 +8,7 @@
 //! Run: SCOUT_TEST_DATABASE_URL=postgres://... SCOUT_TEST_KAFKA_BOOTSTRAP=localhost:9092 \
 //!      cargo test --test kafka_log -- --ignored
 //! (scripts/ci/postgres-tests.sh kafka_log sets the database URL; CI runs it in `test-kafka`.)
-use rskafka::client::partition::{Compression, PartitionClient, UnknownTopicHandling};
+use rskafka::client::partition::{Compression, OffsetAt, PartitionClient, UnknownTopicHandling};
 use rskafka::record::Record;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -453,6 +453,26 @@ impl Broker {
             .expect("open partition")
     }
 
+    /// The offset the next record of the partition gets.
+    fn end(&self, topic: &str, partition: i32) -> i64 {
+        self.runtime
+            .block_on(
+                self.partition(topic, partition)
+                    .get_offset(OffsetAt::Latest),
+            )
+            .expect("read high watermark")
+    }
+
+    /// Drop the records before `offset`, as retention does.
+    fn trim(&self, topic: &str, partition: i32, offset: i64) {
+        self.runtime
+            .block_on(
+                self.partition(topic, partition)
+                    .delete_records(offset, 5_000),
+            )
+            .expect("delete records");
+    }
+
     /// Append a record of `run_id` that no reducer can decode.
     fn produce_undecodable(&self, topic: &str, run_id: &str) {
         let record = Record {
@@ -619,15 +639,25 @@ fn runs_sharing_the_log_and_a_replica_directory_are_each_rebuilt() {
         harness.crawl();
         harness
     });
+    let broker = Broker::connect(&bootstrap);
+    let topics =
+        ["crawl-results", "crawl-events"].map(|kind| format!("{}.{kind}", first.topic_prefix));
+    let mut ends_of_first = Vec::new();
     let snapshots = [&first, &second].map(|harness| {
         let snapshot = harness.materialize_live();
         summary(&harness.relay(true, None), "relay --follow");
+        if ends_of_first.is_empty() {
+            for topic in &topics {
+                for partition in 0..3 {
+                    ends_of_first.push((topic, partition, broker.end(topic, partition)));
+                }
+            }
+        }
         snapshot
     });
     // A third run's records in a schema this build does not know stop neither reducer.
-    let broker = Broker::connect(&bootstrap);
-    for topic in ["crawl-results", "crawl-events"] {
-        broker.produce_undecodable(&format!("{}.{topic}", first.topic_prefix), "run-later");
+    for topic in &topics {
+        broker.produce_undecodable(topic, "run-later");
     }
 
     let replica = root.join("replica");
@@ -637,6 +667,34 @@ fn runs_sharing_the_log_and_a_replica_directory_are_each_rebuilt() {
         assert_eq!(reduced["replica_snapshot_id"], snapshot.as_str());
         assert_eq!(reduced["results_applied"], 6, "{reduced}");
     }
+
+    // Retention drops the first run's records; a new replica of the second starts after them.
+    let interrupted = root.join("interrupted-replica");
+    assert_crashed(
+        &second.reduce(&interrupted, false, Some("reduce-after-apply:1")),
+        "reducer",
+    );
+    for (topic, partition, end) in &ends_of_first {
+        broker.trim(topic, *partition, *end);
+    }
+    let late = summary(
+        &second.reduce(&root.join("late-replica"), false, None),
+        "reduce after retention",
+    );
+    assert_eq!(late["parity"], true, "{late}");
+    assert_eq!(late["results_applied"], 6, "{late}");
+
+    // A replica that stopped before records retention has since dropped cannot be completed.
+    for (topic, partition, _) in &ends_of_first {
+        broker.trim(topic, *partition, broker.end(topic, *partition));
+    }
+    let gap = second.reduce(&interrupted, false, None);
+    assert!(!gap.status.success(), "{}", text(&gap.stdout));
+    assert!(
+        text(&gap.stderr).contains("no longer in the log"),
+        "{}",
+        text(&gap.stderr)
+    );
 
     let mut database = postgres::Client::connect(&database_url, postgres::NoTls).expect("connect");
     let _ = database.execute(

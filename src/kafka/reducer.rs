@@ -71,6 +71,10 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
     let mut state = ReducerState::open(options.data_dir)?;
     let mut log = Log::connect(options.bootstrap)?;
     let partitions = wait_for_topics(&mut log, options)?;
+    for (topic, partition) in &partitions {
+        let earliest = log.earliest_offset(topic, *partition)?;
+        state.resume(options.run_id, topic, *partition, earliest)?;
+    }
     crate::observability::set_ready(true);
     // Without --follow, read what the log holds now and stop there.
     let mut stop_at = BTreeMap::new();
@@ -99,7 +103,16 @@ pub(super) fn reduce(options: &ReduceOptions<'_>) -> Result<ReduceSummary, Error
             {
                 continue;
             }
-            let (records, high_watermark) = log.fetch(topic, *partition, next, FETCH_WAIT)?;
+            let (records, high_watermark) = match log.fetch(topic, *partition, next, FETCH_WAIT) {
+                Ok(fetched) => fetched,
+                Err(error) => {
+                    // Say so when the fetch failed because retention overtook this reducer.
+                    if let Ok(earliest) = log.earliest_offset(topic, *partition) {
+                        state.resume(options.run_id, topic, *partition, earliest)?;
+                    }
+                    return Err(error);
+                }
+            };
             let partition_label = partition.to_string();
             let lag = |next: i64| (high_watermark - next).max(0) as f64;
             KAFKA_CONSUMER_LAG.set(&[topic, &partition_label], lag(next));
