@@ -57,7 +57,7 @@ next crawl replaces them (their pod template carries the run ID).
 
 To crawl again, set a new run ID: `helm upgrade ... --set crawl.runId=run-$(openssl rand -hex 32)`.
 Changing the run ID restarts the coordinator and the workers; the index Job is renamed with its inputs,
-so a new crawl gets a new Job.
+so a new crawl gets a new Job, whose Generation replaces the active one.
 
 The coordinator, the index Job and `serve` share one `ReadWriteOnce` volume, so `serve` and the Job are
 scheduled onto the coordinator's node. For several nodes use a `ReadWriteMany` storage class

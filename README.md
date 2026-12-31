@@ -235,7 +235,8 @@ a keyword-only index, and then serves it.
 - **Network.** The search API binds `127.0.0.1` only and has no TLS or authentication. The
   coordinator's gRPC port and Postgres are reachable only inside the Compose network.
 - **Other crawls.** Copy `docker/sources.fixture.toml`, point `SCOUT_SOURCES_CONFIG_FILE` at the
-  copy and set a new `SCOUT_CRAWL_RUN_ID` (see `.env.example`).
+  copy and set a new `SCOUT_CRAWL_RUN_ID` (see `.env.example`). On an existing volume the new
+  crawl's Generation replaces the active one once it is built.
 - **Published image.** The Quickstart shows the command. The image is `linux/amd64` only and is
   built from `main` (tags: commit SHA and `latest`) and from `v*` tags.
 - **Smoke test.** `scripts/ci/compose-smoke.sh 3` is what CI runs. It starts the `obs` profile too

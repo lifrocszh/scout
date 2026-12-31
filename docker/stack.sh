@@ -12,8 +12,9 @@
 #   stack.sh index         Materialize the finished crawl into a snapshot, build
 #                          an index Generation (keyword-only unless
 #                          SCOUT_INDEX_MODE says otherwise), activate and
-#                          verify it. A no-op when a Generation is already
-#                          active, so `docker compose up` is safe to repeat.
+#                          verify it. A no-op once this run is indexed, so
+#                          `docker compose up` is safe to repeat; a new run
+#                          replaces the active Generation.
 #   stack.sh kafka-relay   Optional (Compose `kafka` profile, chart kafka.enabled): copy the run's
 #                          outbox into Kafka until its snapshot is published (ADR 0003).
 #   stack.sh kafka-reduce  Optional: rebuild the run's snapshot from Kafka alone into its own
@@ -88,12 +89,30 @@ worker() {
   exec scout worker --coordinator "http://$COORDINATOR_HOST:$PORT" --data-dir /tmp/scout-worker
 }
 
+# Whether an active Generation was built from this run's snapshot.
+built_from_this_run() { # <generation ID>
+  local snapshot
+  snapshot=$(sed -n 's/^ *"snapshot_id": "\(snapshot-[0-9a-f]*\)".*/\1/p' \
+    "$DATA/crawls/$RUN_ID/crawl-manifest.json" 2>/dev/null) || return 1
+  [ -n "$snapshot" ] &&
+    grep -qs "\"corpus_snapshot_id\": \"$snapshot\"" "$DATA/generations/$1/generation-manifest.json"
+}
+
 index() {
-  if scout index verify --data-dir "$DATA" >/dev/null 2>&1; then
-    log "an index Generation is already active in $DATA; nothing to do"
-    return 0
+  # The run this step last indexed. The active Generation alone does not tell: it may be an earlier
+  # run's, or one an operator went back to.
+  local record="$DATA/config/indexed-run" active out snapshot generation staged kept=
+  if active=$(scout index verify --data-dir "$DATA" 2>/dev/null); then
+    active=${active#generation verified: }
+    # A volume from before this record has none; there the snapshots tell.
+    if [ "$(cat "$record" 2>/dev/null)" = "$RUN_ID" ] ||
+      { [ ! -e "$record" ] && built_from_this_run "$active"; }; then
+      log "crawl $RUN_ID is already indexed; Generation $active stays active"
+      return 0
+    fi
   fi
-  local out snapshot generation
+
+  # From here every step can be repeated, so an interrupted one starts over.
   out=$(scout crawl --config "$CONFIG" --data-dir "$DATA" --materialize-spool "$RUN_ID")
   printf '%s\n' "$out"
   snapshot=$(sed -n 's/^crawl materialization complete: .*snapshot_id=\([^ ]*\).*/\1/p' <<<"$out")
@@ -107,9 +126,18 @@ index() {
   printf '%s\n' "$out"
   generation=$(sed -n 's/^index build complete: generation_id=\([^ ]*\).*/\1/p' <<<"$out")
   [ -n "$generation" ] || { log "could not read the Generation ID from the build output"; return 1; }
+  # A step interrupted before activating left the same Generation staged as well. The ID covers the
+  # content, so keep only the newest copy, or none if an earlier run with the same content sealed it.
+  [ ! -d "$DATA/generations/$generation" ] || kept=1
+  ls -dt "$DATA"/generations/.staging/*/ | while read -r staged; do
+    grep -qs "\"generation_id\": \"$generation\"" "$staged/generation-manifest.json" || continue
+    [ -z "$kept" ] || rm -r "$staged"
+    kept=1
+  done
 
   scout index activate --generation "$generation" --data-dir "$DATA"
   scout index verify --data-dir "$DATA"
+  printf '%s\n' "$RUN_ID" >"$record"
   log "ready: snapshot=$snapshot generation=$generation"
 }
 

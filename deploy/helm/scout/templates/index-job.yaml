@@ -1,7 +1,7 @@
 {{- if .Values.index.enabled }}
 {{- /* The name carries a hash of everything the Job runs with: a Job's pod template is immutable, so
        a changed spec is a new Job (Helm deletes the old one) and re-running the index step is a no-op
-       once a Generation is active. */}}
+       once the run is indexed. */}}
 {{- $hash := printf "%s|%s|%s|%s" .Values.crawl.runId (include "scout.image" .) .Values.index.mode (include (print $.Template.BasePath "/configmap.yaml") . | sha256sum) | sha256sum | trunc 8 }}
 apiVersion: batch/v1
 kind: Job
