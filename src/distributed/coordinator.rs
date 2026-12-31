@@ -414,6 +414,19 @@ fn coordinator_main(
             "success",
             serde_json::json!({"crawl_run_id": run_id}),
         );
+        // The database commit comes before the log line that supervisors and materialization
+        // wait for. A scheduled run cannot be resumed once it completed.
+        if !scheduled
+            && let Some(stop_reason) = frontier.completed_run_stop_reason(&run_id)?
+            && !Events::recorded(&cli.data_dir, &run_id, "crawl.completed")?
+        {
+            emit_shared(
+                &events,
+                "crawl.completed",
+                "success",
+                scheduling::completed_event_data(&run_id, &run_config, false, &stop_reason, &[]),
+            );
+        }
     }
     let general_database_lanes = database::FrontierPool::lane_count()?;
     emit_shared(

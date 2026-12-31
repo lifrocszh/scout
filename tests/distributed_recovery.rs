@@ -979,6 +979,42 @@ fn run_ends_when_its_last_task_dies_on_the_final_attempt() {
 
 #[test]
 #[ignore = "requires disposable PostgreSQL database"]
+fn restarted_coordinator_reports_a_completion_it_had_not_logged() {
+    let fixture = Fixture::with_sitemaps("none");
+    let mut run = Run::new(&fixture, &[("docs", &["/good"])], 5, 0, 50, 2);
+    let coordinator = run.coordinator("before-crash");
+    run.finish_workers(&mut [run.worker("only-worker", None)]);
+    let completions = |run: &Run| {
+        run.events()
+            .into_iter()
+            .filter(|event| event["event"] == "crawl.completed")
+            .collect::<Vec<_>>()
+    };
+    wait(|| completions(&run).len() == 1, "logged completion");
+    let original = completions(&run).remove(0);
+    drop(coordinator);
+    // What a crash between the database commit and the log line leaves behind.
+    let log = run.dir.join("logs").join(format!("{}.jsonl", run.id));
+    let without = fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .filter(|line| !line.contains("\"event\":\"crawl.completed\""))
+        .map(|line| format!("{line}\n"))
+        .collect::<String>();
+    fs::write(&log, without).unwrap();
+    for label in ["after-crash", "after-second-restart"] {
+        let coordinator = run.coordinator(label);
+        wait(|| completions(&run).len() == 1, "repeated completion event");
+        thread::sleep(Duration::from_millis(300));
+        let repeated = completions(&run);
+        assert_eq!(repeated.len(), 1, "{label}");
+        assert_eq!(repeated[0]["data"], original["data"]);
+        drop(coordinator);
+    }
+}
+
+#[test]
+#[ignore = "requires disposable PostgreSQL database"]
 fn exact_target_with_drained_frontier_is_frontier_exhausted() {
     let fixture = Fixture::new();
     let mut run = Run::new(&fixture, &[("docs", &["/good"])], 1, 0, 50, 1);

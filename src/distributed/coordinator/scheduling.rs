@@ -1406,17 +1406,33 @@ fn publish_completed_run(
     events.push(Event {
         name: "crawl.completed",
         level: "success",
-        data: serde_json::json!({
-            "crawl_run_id": context.run_id,
-            "stop_reason": run.stop_reason,
-            "scheduled": context.scheduled,
-            "selected_source_ids": context.config.sources.iter()
-                .map(|source| source.source_id.clone()).collect::<Vec<_>>(),
-            "completed_source_ids": run.source_ids,
-            "durable_event": true,
-        }),
+        data: completed_event_data(
+            &context.run_id,
+            &context.config,
+            context.scheduled,
+            run.stop_reason,
+            &run.source_ids,
+        ),
     });
     Ok(())
+}
+
+pub(super) fn completed_event_data(
+    run_id: &str,
+    config: &Config,
+    scheduled: bool,
+    stop_reason: &str,
+    completed_source_ids: &[String],
+) -> serde_json::Value {
+    serde_json::json!({
+        "crawl_run_id": run_id,
+        "stop_reason": stop_reason,
+        "scheduled": scheduled,
+        "selected_source_ids": config.sources.iter()
+            .map(|source| source.source_id.clone()).collect::<Vec<_>>(),
+        "completed_source_ids": completed_source_ids,
+        "durable_event": true,
+    })
 }
 
 fn completion_reason(

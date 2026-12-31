@@ -4,7 +4,7 @@ use serde::Serialize;
 use serde_json::Value;
 use std::fs::{self, File, OpenOptions};
 use std::io;
-use std::io::{BufWriter, Write};
+use std::io::{BufRead, BufWriter, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
@@ -85,6 +85,21 @@ impl Events {
             },
             created,
         ))
+    }
+
+    /// Whether the run's log already holds a whole line for `event`.
+    pub(crate) fn recorded(data_dir: &Path, run_id: &str, event: &str) -> Result<bool, Error> {
+        let path = data_dir.join("logs").join(format!("{run_id}.jsonl"));
+        let log = fs::File::open(&path)
+            .map_err(|error| Error::storage(format!("read event log: {error}")))?;
+        for line in io::BufReader::new(log).split(b'\n') {
+            let line = line.map_err(|error| Error::storage(format!("read event log: {error}")))?;
+            // A crash can leave a partial line behind.
+            if serde_json::from_slice::<Value>(&line).is_ok_and(|record| record["event"] == event) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     pub(crate) fn emit(&mut self, event: &str, outcome: &'static str, data: Value) {

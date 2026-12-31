@@ -59,6 +59,21 @@ impl FrontierStore {
         Ok(())
     }
 
+    /// The stop reason of a completed run; `None` while it has not completed.
+    pub(crate) fn completed_run_stop_reason(
+        &mut self,
+        run_id: &str,
+    ) -> Result<Option<String>, Error> {
+        self.client
+            .query_opt(
+                "SELECT stop_reason FROM scout_crawl_runs
+                 WHERE crawl_run_id = $1 AND status = 'completed'",
+                &[&run_id],
+            )
+            .map(|row| row.and_then(|row| row.get(0)))
+            .map_err(|error| Error::database("read crawl stop reason", &error))
+    }
+
     pub(crate) fn run_is_completed(&mut self, run_id: &str) -> Result<bool, Error> {
         self.client
             .query_opt(
