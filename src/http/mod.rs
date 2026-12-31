@@ -16,7 +16,7 @@ use super::generation::{
     ActiveGeneration, IndexGeneration, LifecycleAction, PageQuery, SearchMode, read_pointer,
 };
 use super::observability::metrics::{self, Role};
-use super::observability::{Events, start_exporter};
+use super::observability::{Events, emit_shared, start_exporter};
 use super::storage::{new_run_id, sha256_hex};
 use crate::cli::{Cli, Operation};
 use crate::error::Error;
@@ -32,7 +32,6 @@ use std::sync::{
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-const SERVE_ACTIVE_WORKERS: usize = 1;
 const SERVE_REQUEST_QUEUE_CAPACITY: usize = 1;
 /// Connections being read, answered or written at once. Each has its own thread.
 const SERVE_MAX_CONNECTIONS: usize = 64;
@@ -95,15 +94,16 @@ pub(crate) fn run_serve(cli: &Cli) -> i32 {
     let ready = IndexGeneration::at(&cli.data_dir)
         .lifecycle(LifecycleAction::Recover)
         .is_ok();
-    let state = Arc::new(ServingState {
-        data_dir: cli.data_dir.clone(),
-        active_generation: Mutex::new(None),
-    });
     events.emit(
         "serve.started",
         "success",
         json!({"bind": bind, "ready": ready, "data_dir": cli.data_dir}),
     );
+    let state = Arc::new(ServingState {
+        data_dir: cli.data_dir.clone(),
+        active_generation: Mutex::new(None),
+        events: Arc::new(Mutex::new(events)),
+    });
     let bound = listener
         .local_addr()
         .map(|address| address.to_string())
@@ -127,7 +127,7 @@ pub(crate) fn run_serve(cli: &Cli) -> i32 {
             // This keeps TCP from resetting a client that is still sending its small body.
             let _ =
                 read_http_request_with_timeout(&mut stream, SERVE_OVERLOAD_REQUEST_READ_TIMEOUT);
-            reject_overloaded(stream, "UNKNOWN", "-", &state.data_dir, access.clone());
+            reject_overloaded(stream, "UNKNOWN", "-", access.clone());
             continue;
         }
         let connection = connections.clone();
@@ -202,11 +202,12 @@ impl RequestQueue {
     }
 }
 
+/// Rejections are counted and go to the access log, but not to the event log: a server under
+/// overload must not fill the disk with them.
 fn reject_overloaded(
     mut stream: TcpStream,
     method: &str,
     target: &str,
-    data_dir: &std::path::Path,
     access_log: Option<Arc<Mutex<Option<File>>>>,
 ) {
     let peer = stream.peer_addr().ok();
@@ -221,24 +222,13 @@ fn reject_overloaded(
     let _ = write_http_response(&mut stream, 503, &body, Duration::from_secs(1));
     metrics::HTTP_REQUESTS.inc(&["overloaded", "503"]);
     write_access_log(access_log, peer, method, target, 503, body.len());
-    if let Ok(mut events) = Events::open(data_dir, &request_id, "serve") {
-        events.emit(
-            "serve.request_rejected",
-            "failure",
-            json!({
-                "request_id": request_id,
-                "reason": "capacity_reached",
-                "status": 503,
-                "active_workers": SERVE_ACTIVE_WORKERS,
-                "queued_connections": SERVE_REQUEST_QUEUE_CAPACITY,
-            }),
-        );
-    }
 }
 
 struct ServingState {
     data_dir: std::path::PathBuf,
     active_generation: Mutex<Option<CachedGeneration>>,
+    /// The log of this process. Requests share it, so traffic does not create files.
+    events: Arc<Mutex<Events>>,
 }
 
 struct CachedGeneration {
@@ -325,7 +315,7 @@ fn handle_http_connection(
         }
     } else {
         let Some(answered) = queue.submit(&request) else {
-            reject_overloaded(stream, method, target, &state.data_dir, access_log);
+            reject_overloaded(stream, method, target, access_log);
             return;
         };
         match answered.recv() {
@@ -350,25 +340,28 @@ fn handle_http_connection(
     );
     metrics::HTTP_REQUESTS.inc(&[route_label(method, path), &status.to_string()]);
     write_access_log(access_log, peer, method, target, status, body_bytes.len());
-    if let Ok(mut events) = Events::open(&state.data_dir, &request_id, "serve") {
-        let event = if path == "/v1/search" {
-            "search.completed"
-        } else {
-            "http.completed"
-        };
-        events.emit(
-            event,
-            if status < 400 { "success" } else { "failure" },
-            json!({
-                "request_id": request_id,
-                "method": method,
-                "path": path,
-                "status": status,
-                "query_hash": if path == "/v1/search" { search_query_hash(body) } else { Value::Null },
-                "query_length": if path == "/v1/search" { search_query_length(body) } else { 0 },
-            }),
-        );
+    // Probes run every few seconds for as long as the process lives, and say nothing new.
+    if request.is_health_check() {
+        return;
     }
+    let event = if path == "/v1/search" {
+        "search.completed"
+    } else {
+        "http.completed"
+    };
+    emit_shared(
+        &state.events,
+        event,
+        if status < 400 { "success" } else { "failure" },
+        json!({
+            "request_id": request_id,
+            "method": method,
+            "path": path,
+            "status": status,
+            "query_hash": if path == "/v1/search" { search_query_hash(body) } else { Value::Null },
+            "query_length": if path == "/v1/search" { search_query_length(body) } else { 0 },
+        }),
+    );
 }
 
 /// A bounded route label: unknown paths all count as `other`, never as their own series.
@@ -686,6 +679,9 @@ mod tests {
         let state = Arc::new(ServingState {
             data_dir: data_dir.clone(),
             active_generation: Mutex::new(None),
+            events: Arc::new(Mutex::new(
+                Events::open(&data_dir, &new_run_id(), "serve").unwrap(),
+            )),
         });
         let queue = RequestQueue::start(|_| Ok(json!("x".repeat(LARGE_RESPONSE_BYTES)))).unwrap();
         let search = || {

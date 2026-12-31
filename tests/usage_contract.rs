@@ -1125,3 +1125,66 @@ fn health_checks_answer_while_clients_are_silent_or_searches_overload_the_server
     assert!(statuses.contains(&200), "no search was answered");
     assert!(statuses.contains(&503), "the server never reached capacity");
 }
+
+#[test]
+fn serving_requests_does_not_add_log_files() {
+    let data_dir = widget_generation("serve-logs");
+    let address = free_address();
+    let _serve = ServeProcess::start(data_dir.path(), &address);
+    wait_for_health(&address);
+    let log_files = || {
+        fs::read_dir(data_dir.path().join("logs"))
+            .expect("read logs")
+            .map(|entry| entry.expect("read log entry").path())
+            .collect::<std::collections::BTreeSet<_>>()
+    };
+    let before = log_files();
+    for _ in 0..5 {
+        for path in ["/v1/healthz", "/v1/readyz", "/v1/generation"] {
+            http_json(&address, "GET", path, b"").expect("GET response");
+        }
+        http_json(
+            &address,
+            "POST",
+            "/v1/search",
+            br#"{"query":"widget","mode":"keyword"}"#,
+        )
+        .expect("search response");
+    }
+
+    // The event is written after the response, so the last one may still be on its way.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let events = loop {
+        let events = log_files()
+            .iter()
+            .flat_map(|path| {
+                fs::read_to_string(path)
+                    .expect("read event log")
+                    .lines()
+                    .map(|line| serde_json::from_str::<Value>(line).expect("parse event"))
+                    .collect::<Vec<_>>()
+            })
+            .filter(|event| event["component"] == "serve")
+            .collect::<Vec<_>>();
+        let searches = events
+            .iter()
+            .filter(|event| event["event"] == "search.completed")
+            .count();
+        if searches == 5 || Instant::now() > deadline {
+            break events;
+        }
+        thread::sleep(Duration::from_millis(20));
+    };
+    assert_eq!(log_files(), before, "requests added log files");
+    let requests = |path: &str| {
+        events
+            .iter()
+            .filter(|event| event["data"]["path"] == path)
+            .map(|event| event["data"]["request_id"].as_str().expect("request ID"))
+            .collect::<std::collections::BTreeSet<_>>()
+            .len()
+    };
+    assert_eq!(requests("/v1/search"), 5);
+    assert_eq!(requests("/v1/generation"), 5);
+    assert_eq!(requests("/v1/healthz") + requests("/v1/readyz"), 0);
+}

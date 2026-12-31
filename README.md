@@ -158,7 +158,9 @@ and `GET /v1/generation`.
 
 `serve` answers one request at a time and lets one more wait; the next gets `503` with the code
 `overloaded` and should be retried. `/v1/healthz` and `/v1/readyz` do not count and answer at any
-load. A client has 5 seconds to send its request and 10 seconds to read the response.
+load. A client has 5 seconds to send its request and 10 seconds to read the response. Each answered
+request adds one line to the process's event log in `<data-dir>/logs`, except health checks. That
+file is not rotated.
 
 ### Keyword queries
 
