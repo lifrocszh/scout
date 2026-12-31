@@ -1,5 +1,5 @@
 use crate::error::Error;
-use crate::storage::new_run_id;
+use crate::storage::{lock_exclusive, new_run_id};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
@@ -7,7 +7,7 @@ use std::fs;
 use std::fs::{File, OpenOptions};
 use std::io;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 const CACHE_SCHEMA: &str = "scout.embedding-reuse-cache.v1";
 const CACHE_RECORD_MAGIC: &[u8] = b"SCOUT-EMBEDDING-CACHE-V1\0";
@@ -26,17 +26,8 @@ pub(super) struct EmbeddingReuseCache {
     vectors: File,
     index: File,
     entries: HashMap<[u8; 32], u64>,
-    _lock: CacheLock,
-}
-
-struct CacheLock {
-    path: PathBuf,
-}
-
-impl Drop for CacheLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
-    }
+    // Released by the kernel when the file closes, also when the build is killed.
+    _lock: File,
 }
 
 impl EmbeddingReuseCache {
@@ -48,7 +39,9 @@ impl EmbeddingReuseCache {
         let cache_root = root.join(embedding_fingerprint);
         fs::create_dir_all(&cache_root)
             .map_err(|error| Error::storage(format!("create embedding reuse cache: {error}")))?;
-        let lock = acquire_lock(&cache_root.join("writer.lock"))?;
+        let lock = lock_exclusive(&cache_root.join("writer.lock"))
+            .map_err(|error| Error::storage(format!("acquire embedding cache lock: {error}")))?
+            .ok_or_else(|| Error::storage("embedding reuse cache is already in use"))?;
         let identity = CacheIdentity {
             schema_version: CACHE_SCHEMA.into(),
             embedding_fingerprint: embedding_fingerprint.into(),
@@ -259,42 +252,6 @@ impl EmbeddingReuseCache {
             .and_then(|_| self.index.sync_data())
             .map_err(|error| Error::storage(format!("publish embedding cache index: {error}")))
     }
-}
-
-fn acquire_lock(path: &Path) -> Result<CacheLock, Error> {
-    for attempt in 0..2 {
-        match OpenOptions::new().write(true).create_new(true).open(path) {
-            Ok(mut file) => {
-                writeln!(file, "{}", std::process::id())
-                    .and_then(|_| file.sync_all())
-                    .map_err(|error| {
-                        Error::storage(format!("write embedding cache lock: {error}"))
-                    })?;
-                return Ok(CacheLock {
-                    path: path.to_path_buf(),
-                });
-            }
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists && attempt == 0 => {
-                let owner = fs::read_to_string(path)
-                    .ok()
-                    .and_then(|text| text.trim().parse::<u32>().ok());
-                let live =
-                    owner.is_some_and(|pid| Path::new("/proc").join(pid.to_string()).exists());
-                if live {
-                    return Err(Error::storage("embedding reuse cache is already in use"));
-                }
-                let _ = fs::remove_file(path);
-            }
-            Err(error) => {
-                return Err(Error::storage(format!(
-                    "acquire embedding cache lock: {error}"
-                )));
-            }
-        }
-    }
-    Err(Error::storage(
-        "could not acquire embedding reuse cache lock",
-    ))
 }
 
 fn atomic_write(path: &Path, bytes: &[u8]) -> Result<(), Error> {

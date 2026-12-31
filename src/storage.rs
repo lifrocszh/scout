@@ -2,7 +2,7 @@ use crate::error::Error;
 use chrono::{SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions, TryLockError};
 use std::io::{self, Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -68,6 +68,21 @@ pub(crate) fn write_replacing(path: &Path, bytes: &[u8]) -> Result<(), Error> {
     }
     verify_file(path, bytes)?;
     sync_directory(parent)
+}
+
+/// Take the advisory lock on the file at `path`, creating it if needed. `None` means another
+/// process holds it. The lock lasts as long as the returned file is open.
+pub(crate) fn lock_exclusive(path: &Path) -> io::Result<Option<File>> {
+    let file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path)?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(file)),
+        Err(TryLockError::WouldBlock) => Ok(None),
+        Err(TryLockError::Error(error)) => Err(error),
+    }
 }
 
 fn verify_file(path: &Path, expected: &[u8]) -> Result<(), Error> {

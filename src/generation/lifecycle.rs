@@ -2,11 +2,11 @@ use super::GenerationPointer;
 use super::checksums::refresh_manifest_checksum;
 use super::validation::{load_generation_manifest, validate_generation, write_generation_manifest};
 use crate::error::Error;
-use crate::storage::new_run_id;
+use crate::storage::{lock_exclusive, new_run_id};
 use serde_json::{Value, json};
 use std::collections::HashSet;
 use std::ffi::OsStr;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -49,16 +49,14 @@ pub(crate) fn activate_generation(data_dir: &Path, generation_id: &str) -> Resul
 }
 
 pub(crate) fn recover_generation(data_dir: &Path) -> Result<Value, Error> {
-    let current = read_pointer(data_dir, "CURRENT").ok().flatten();
-    if let Some(pointer) = current.as_ref()
-        && validate_pointer(data_dir, pointer).is_ok()
-    {
-        return Ok(json!({
-            "generation_id": pointer.generation_id,
-            "manifest_sha256": pointer.manifest_sha256,
-            "fallback": false,
-            "ready": true,
-        }));
+    if let Some(ready) = valid_current(data_dir) {
+        return Ok(ready);
+    }
+    // Only a repair needs the lock, so `serve` can start while an activation runs. The operation
+    // that held it may have written a valid CURRENT in the meantime.
+    let _lock = GenerationLock::acquire(data_dir)?;
+    if let Some(ready) = valid_current(data_dir) {
+        return Ok(ready);
     }
 
     let previous = read_pointer(data_dir, "PREVIOUS").ok().flatten();
@@ -104,6 +102,17 @@ pub(crate) fn recover_generation(data_dir: &Path) -> Result<Value, Error> {
         }));
     }
     Err(Error::invalid("no valid sealed Generation is available"))
+}
+
+fn valid_current(data_dir: &Path) -> Option<Value> {
+    let pointer = read_pointer(data_dir, "CURRENT").ok().flatten()?;
+    validate_pointer(data_dir, &pointer).ok()?;
+    Some(json!({
+        "generation_id": pointer.generation_id,
+        "manifest_sha256": pointer.manifest_sha256,
+        "fallback": false,
+        "ready": true,
+    }))
 }
 
 pub(crate) fn prune_generations(
@@ -152,8 +161,11 @@ pub(crate) fn prune_generations(
     Ok(json!({"removed": removed, "kept": kept}))
 }
 
+/// Keeps activation, prune and recovery from changing Generations at the same time. The lock belongs
+/// to the open file, not to its presence: the kernel releases it when the process ends, however it
+/// ends. The file itself stays, because removing it would let two processes lock different files.
 struct GenerationLock {
-    path: PathBuf,
+    _file: File,
 }
 
 impl GenerationLock {
@@ -161,20 +173,13 @@ impl GenerationLock {
         let generations = data_dir.join("generations");
         fs::create_dir_all(&generations)
             .map_err(|e| Error::storage(format!("create Generation directory: {e}")))?;
-        let path = generations.join(".generation.lock");
-        match OpenOptions::new().write(true).create_new(true).open(&path) {
-            Ok(_) => Ok(Self { path }),
-            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => Err(Error::storage(
+        match lock_exclusive(&generations.join(".generation.lock")) {
+            Ok(Some(file)) => Ok(Self { _file: file }),
+            Ok(None) => Err(Error::storage(
                 "another Generation operation is in progress",
             )),
-            Err(error) => Err(Error::storage(format!("create Generation lock: {error}"))),
+            Err(error) => Err(Error::storage(format!("acquire Generation lock: {error}"))),
         }
-    }
-}
-
-impl Drop for GenerationLock {
-    fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
     }
 }
 

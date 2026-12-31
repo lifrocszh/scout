@@ -2,7 +2,7 @@ use std::fs;
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output};
+use std::process::{Command, Output, Stdio};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
@@ -1281,4 +1281,99 @@ fn activation_finishes_an_interrupted_seal() {
         scout_ok(&data_dir, &["index", "verify"]);
         fs::remove_dir_all(data_dir).expect("cleanup");
     }
+}
+
+#[test]
+fn generation_lock_ends_with_its_holder() {
+    let (data_dir, snapshot_id) = crawled_data_dir("generation-lock");
+    let lock_path = data_dir.join("generations/.generation.lock");
+    fs::create_dir_all(lock_path.parent().expect("lock directory"))
+        .expect("create Generation directory");
+    fs::write(&lock_path, b"").expect("leave the lock file of a killed operation");
+    let [first, second] = activated_generations(&data_dir, &snapshot_id, [240, 200]);
+    fs::write(&lock_path, b"").expect("leave the lock file of a killed operation");
+    scout_ok(&data_dir, &["index", "prune"]);
+
+    // A live holder still keeps the others out of the pointers.
+    let held = fs::File::create(&lock_path).expect("open lock file");
+    held.lock().expect("hold the lock");
+    let in_progress = |args: &[&str]| {
+        let output = scout(&data_dir, args);
+        let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+        assert!(!output.status.success(), "scout {args:?} ignored the lock");
+        assert!(
+            stderr.contains("another Generation operation is in progress"),
+            "stderr: {stderr}"
+        );
+    };
+    in_progress(&["index", "activate", "--generation", &first]);
+    in_progress(&["index", "prune"]);
+    // Recovery only needs the lock when it has to write CURRENT.
+    scout_ok(&data_dir, &["index", "recover"]);
+    fs::write(data_dir.join("CURRENT"), b"").expect("truncate CURRENT");
+    in_progress(&["index", "recover"]);
+
+    // `serve` starts during an activation and answers from the previous Generation.
+    let address = TcpListener::bind(("127.0.0.1", 0))
+        .and_then(|listener| listener.local_addr())
+        .expect("reserve serve port")
+        .to_string();
+    let mut serve = Command::new(env!("CARGO_BIN_EXE_scout"))
+        .args(["serve", "--bind", &address, "--data-dir"])
+        .arg(&data_dir)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .expect("start scout serve");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut ready = String::new();
+    while !ready.starts_with("HTTP/1.1 200") && Instant::now() < deadline {
+        ready.clear();
+        if let Ok(mut stream) = TcpStream::connect(&address) {
+            let _ = stream.write_all(b"GET /v1/readyz HTTP/1.1\r\n\r\n");
+            let _ = stream.read_to_string(&mut ready);
+        }
+        thread::sleep(Duration::from_millis(20));
+    }
+    serve.kill().expect("stop scout serve");
+    serve.wait().expect("reap scout serve");
+    assert!(ready.starts_with("HTTP/1.1 200"), "response: {ready:?}");
+    assert!(ready.contains(&first), "response: {ready:?}");
+
+    drop(held);
+    scout_ok(&data_dir, &["index", "recover"]);
+    assert_eq!(current_generation(&data_dir), first);
+    scout_ok(&data_dir, &["index", "activate", "--generation", &second]);
+    fs::remove_dir_all(data_dir).expect("cleanup");
+}
+
+#[test]
+fn embedding_cache_lock_ends_with_its_holder() {
+    let (data_dir, snapshot_id) = crawled_data_dir("embedding-cache-lock");
+    write_index_profile(&data_dir, &snapshot_id, 240, 384, 5);
+    let build = [
+        "index",
+        "build",
+        "--corpus",
+        &snapshot_id,
+        "--mode",
+        "semantic-only",
+    ];
+    scout_ok(&data_dir, &build);
+    let lock_path = find_single_child(&data_dir, "generation-embedding-cache").join("writer.lock");
+
+    // The builder was killed, and in the next container its process ID belongs to someone else.
+    fs::write(&lock_path, "1\n").expect("leave the lock file of a killed build");
+    scout_ok(&data_dir, &build);
+
+    let held = fs::File::create(&lock_path).expect("open lock file");
+    held.lock().expect("hold the lock");
+    let blocked = scout(&data_dir, &build);
+    assert!(!blocked.status.success(), "the build ignored the lock");
+    let stderr = String::from_utf8_lossy(&blocked.stderr);
+    assert!(
+        stderr.contains("embedding reuse cache is already in use"),
+        "stderr: {stderr}"
+    );
+    fs::remove_dir_all(data_dir).expect("cleanup");
 }
